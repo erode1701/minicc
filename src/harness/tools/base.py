@@ -47,6 +47,17 @@ class ApprovalAction(Protocol):
     def execute(self, checkpoint: Callable[[], None]) -> str: ...
 
 
+@dataclass(frozen=True)
+class ApprovalSpec:
+    preview: str
+    run: Callable[[Callable[[], None]], str]
+    kind: str = "tool"
+    elevated: bool = False
+
+    def execute(self, checkpoint: Callable[[], None]) -> str:
+        return self.run(checkpoint)
+
+
 class BaseTool(ABC):
     name: str
     description: str
@@ -64,19 +75,10 @@ class BaseTool(ABC):
 
 def tool_definitions(tools: tuple[BaseTool, ...]) -> list[dict]:
     return [
-        {
-            "type": "function",
-            "function": {
-                "name": tool.name,
-                "description": tool.description,
-                "parameters": tool.parameters,
-            },
-        }
-        for tool in tools
+        {"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.parameters}}
+        for t in tools
     ]
 
 
 def schema_size(tools: tuple[BaseTool, ...]) -> int:
-    return len(
-        json.dumps(tool_definitions(tools), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    )
+    return len(json.dumps(tool_definitions(tools), ensure_ascii=False, separators=(",", ":")).encode("utf-8"))

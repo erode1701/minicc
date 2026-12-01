@@ -8,12 +8,12 @@
 
 | 路径 | 职责 |
 | --- | --- |
-| [`src/harness/agent_loop/run_turn.py`](../../src/harness/agent_loop/run_turn.py) | 基于 Generator 的 `run_turn()` 状态机，驱动模型调用、工具执行、去重、超时预算与暂停事件。 |
+| [`src/harness/agent_loop/run_turn.py`](../../src/harness/agent_loop/run_turn.py) | 基于 Generator 的 `run_turn()` 状态机，统一驱动模型调用、工具执行、去重、超时预算与跨进程 `resume_pause` 恢复。 |
 | [`src/runtime/session/chat_session.py`](../../src/runtime/session/chat_session.py) | 会话管理、运行模式切换（`normal`/`plan`/`goal`）、Goal 自动推进循环、HITL 恢复与 `session.json` / `checkpoint.json` 持久化。 |
 | [`src/runtime/task/state.py`](../../src/runtime/task/state.py) | 任务状态 `TaskState`（`goal`、`plan_steps`、`verification_command`、`requirements`、`decisions`、`progress`、`open_questions`）与带锁原子存储 `TaskStateStore`。 |
-| [`src/runtime/hitl/contracts.py`](../../src/runtime/hitl/contracts.py) | `ApprovalRequest`、`ClarificationRequest`、`RetryRequest`、`PlanStep` 及内置 `ask_user`、`update_plan` 工具。 |
+| [`src/runtime/hitl/contracts.py`](../../src/runtime/hitl/contracts.py) | 内置 `ask_user` 与 `update_plan` HITL 工具实现。 |
 | [`src/client/tui_selector.py`](../../src/client/tui_selector.py) | 基于 `prompt_toolkit` 的键盘（`↑`/`↓`/快捷键）与鼠标点选交互式 TUI 选择器及 `/` 斜杠命令自动补全。 |
-| [`src/adapters/storage/json_file.py`](../../src/adapters/storage/json_file.py) | 统一的 `fcntl.flock` + `tempfile.mkstemp` + `os.replace` 原子 JSON 文件读写底座。 |
+| [`src/adapters/storage/json_file.py`](../../src/adapters/storage/json_file.py) | 统一的 `state_root()`、`fcntl.flock`、`atomic_write_json`、`read_json` / `update_json` 及启停集合持久化底座。 |
 
 ## 核心设计逻辑
 

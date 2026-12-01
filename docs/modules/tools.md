@@ -8,10 +8,10 @@
 
 | 路径 | 职责 |
 | --- | --- |
-| [`src/harness/tools/base.py`](../../src/harness/tools/base.py) | `BaseTool`（含 `requires_approval`、`read_only` 属性）、`ToolCall`、`ToolResult`、`ApprovalAction` 契约。 |
-| [`src/harness/tools/registry.py`](../../src/harness/tools/registry.py) | 按稳定顺序注册与查找工具，支持按运行模式（如 `plan` 只读模式）筛选工具集。 |
+| [`src/harness/tools/base.py`](../../src/harness/tools/base.py) | `BaseTool`（含 `requires_approval`、`read_only` 属性）、`ToolCall`、`ToolResult`、`ApprovalAction` 协议与通用 `ApprovalSpec` 契约。 |
+| [`src/harness/tools/registry.py`](../../src/harness/tools/registry.py) | 按稳定顺序注册与查找工具，支持按运行模式筛选与 `~/.minicc/tools.json` 启停持久化。 |
 | [`src/harness/tools/executor.py`](../../src/harness/tools/executor.py) | Schema Draft 2020-12 校验、严格 JSON 解析、Schema 字节预算过滤、审批暂停与恢复、结果截断。 |
-| [`src/harness/permission/workspace.py`](../../src/harness/permission/workspace.py) | 目录 fd + `O_NOFOLLOW` 路径解析、敏感路径拦截、安全递归创建子目录、平台原子目录项交换（`RENAME_SWAP` / `RENAME_EXCHANGE`）。 |
+| [`src/harness/permission/workspace.py`](../../src/harness/permission/workspace.py) | 目录 fd + `O_NOFOLLOW` 路径解析、敏感路径拦截、安全递归创建子目录、平台原子目录项交换（`RENAME_SWAP` / `RENAME_EXCHANGE`）与共享 `diff_preview` / `glob_matches`。 |
 | [`src/adapters/sandbox/executor.py`](../../src/adapters/sandbox/executor.py) | `SandboxPolicy` 与 `SandboxExecutor`：macOS `sandbox-exec` Seatbelt Profile 生成与隔离执行、提权标记与进程组超时清理。 |
 | [`src/harness/tools/builtins/`](../../src/harness/tools/builtins/) | `read`、`write`、`edit`、`bash`、`glob`、`grep`、`tool_search` 内置工具实现。 |
 | [`src/adapters/mcp/client.py`](../../src/adapters/mcp/client.py) | 基于 `subprocess` + JSON-RPC 2.0 over `stdio` 的轻量级 MCP 客户端与 `McpTool(BaseTool)` 适配器。 |

@@ -66,15 +66,12 @@ def _finite_float(value: str) -> float:
 
 
 def _check_references(value: object) -> None:
-    """Reject references which would make a provider dereference the network."""
     if isinstance(value, dict):
         for key, inner in value.items():
-            if key in {"$ref", "$dynamicRef", "$recursiveRef"}:
-                if not isinstance(inner, str) or not inner.startswith("#"):
-                    raise ToolFailure(
-                        "INVALID_TOOL_DEFINITION",
-                        "Tool schemas may only reference definitions in the same schema.",
-                    )
+            if key in {"$ref", "$dynamicRef", "$recursiveRef"} and (
+                not isinstance(inner, str) or not inner.startswith("#")
+            ):
+                raise ToolFailure("INVALID_TOOL_DEFINITION", "Tool schemas may only reference local definitions.")
             _check_references(inner)
     elif isinstance(value, list):
         for inner in value:
@@ -82,57 +79,44 @@ def _check_references(value: object) -> None:
 
 
 def _validated_tool(tool: BaseTool) -> Draft202012Validator:
-    name = getattr(tool, "name", None)
+    name, desc, params = getattr(tool, "name", None), getattr(tool, "description", None), getattr(tool, "parameters", None)
     if not isinstance(name, str) or _TOOL_NAME.fullmatch(name) is None:
         raise ToolFailure("INVALID_TOOL_DEFINITION", "Tool name must match [A-Za-z0-9_-]{1,64}.")
-
-    description = getattr(tool, "description", None)
-    if not isinstance(description, str) or not description.strip():
+    if not isinstance(desc, str) or not desc.strip():
         raise ToolFailure("INVALID_TOOL_DEFINITION", "Tool description must be a non-empty string.")
-
-    parameters = getattr(tool, "parameters", None)
-    if not isinstance(parameters, dict) or parameters.get("type") != "object":
-        raise ToolFailure(
-            "INVALID_TOOL_DEFINITION",
-            "Tool argument schema must be a JSON object schema.",
-        )
+    if not isinstance(params, dict) or params.get("type") != "object":
+        raise ToolFailure("INVALID_TOOL_DEFINITION", "Tool argument schema must be a JSON object schema.")
     try:
-        json.dumps(parameters, ensure_ascii=False, allow_nan=False)
-        _check_references(parameters)
-        Draft202012Validator.check_schema(parameters)
-        return Draft202012Validator(parameters, format_checker=FormatChecker())
+        json.dumps(params, ensure_ascii=False, allow_nan=False)
+        _check_references(params)
+        Draft202012Validator.check_schema(params)
+        return Draft202012Validator(params, format_checker=FormatChecker())
     except ToolFailure:
         raise
     except (TypeError, ValueError, SchemaError, RecursionError) as error:
         raise ToolFailure("INVALID_TOOL_DEFINITION", "Tool argument schema is invalid.") from error
 
 
-def _validate_arguments(
-    raw: str, tool: BaseTool, validator: Draft202012Validator,
-) -> dict:
+def _parse_strict_json(raw: str) -> object:
+    if not isinstance(raw, str):
+        raise ToolFailure("INVALID_JSON", "Provide tool arguments as a JSON object.")
+    if len(raw.encode("utf-8")) > _MAX_ARGUMENT_BYTES:
+        raise ToolFailure("ARGUMENTS_TOO_LARGE", "Tool arguments exceed 64 KiB.")
     try:
-        if not isinstance(raw, str):
-            raise ToolFailure("INVALID_JSON", "Provide tool arguments as a JSON object.")
-        if len(raw.encode("utf-8")) > _MAX_ARGUMENT_BYTES:
-            raise ToolFailure("ARGUMENTS_TOO_LARGE", "Tool arguments exceed 64 KiB.")
-        arguments = json.loads(
-            raw, object_pairs_hook=_unique_object, parse_float=_finite_float, parse_constant=_finite_float,
-        )
-    except ToolFailure:
-        raise
+        return json.loads(raw, object_pairs_hook=_unique_object, parse_float=_finite_float, parse_constant=_finite_float)
     except (TypeError, ValueError, RecursionError, UnicodeError) as error:
-        raise ToolFailure(
-            "INVALID_JSON", "Provide valid JSON without repeated keys or non-finite numbers."
-        ) from error
+        raise ToolFailure("INVALID_JSON", "Provide valid JSON without repeated keys or non-finite numbers.") from error
+
+
+def _validate_arguments(raw: str, tool: BaseTool, validator: Draft202012Validator) -> dict:
+    arguments = _parse_strict_json(raw)
     if not isinstance(arguments, dict):
         raise ToolFailure("INVALID_ARGUMENTS", "Provide tool arguments as a JSON object.")
-
     try:
         validator.validate(arguments)
     except ValidationError as error:
         field_name = next(iter(error.path), None)
-        properties = tool.parameters.get("properties", {})
-        label = f"Field {field_name!r}" if field_name in properties else "Tool arguments"
+        label = f"Field {field_name!r}" if field_name in tool.parameters.get("properties", {}) else "Tool arguments"
         message = f"{label} failed schema rule {error.validator!r}."
         if error.validator == "required" and not error.path:
             missing = [name for name in error.validator_value if name not in arguments]
@@ -145,27 +129,17 @@ def _validate_arguments(
 
 
 def fingerprint_arguments(raw: str) -> str:
-    """Canonicalize only arguments accepted by the executor's strict JSON parser."""
     if not isinstance(raw, str):
         return repr(raw)
     try:
-        if len(raw.encode("utf-8")) > _MAX_ARGUMENT_BYTES:
-            return raw
-    except UnicodeError:
-        return raw
-    try:
-        value = json.loads(
-            raw, object_pairs_hook=_unique_object, parse_float=_finite_float, parse_constant=_finite_float,
-        )
+        value = _parse_strict_json(raw)
         return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    except (TypeError, ValueError, RecursionError, UnicodeError):
+    except (ToolFailure, TypeError, ValueError, RecursionError, UnicodeError):
         return raw
 
 
 def _failure(call: ToolCall, error: Exception) -> ToolResult:
-    if isinstance(error, ToolFailure):
-        return ToolResult(call.call_id, str(error)[:_MAX_RESULT_CHARS], error.code)
-    if isinstance(error, ToolTimeout):
+    if isinstance(error, (ToolFailure, ToolTimeout)):
         return ToolResult(call.call_id, str(error)[:_MAX_RESULT_CHARS], error.code)
     return ToolResult(call.call_id, "工具执行失败。请检查参数或换一种做法。", "TOOL_ERROR")
 
@@ -174,18 +148,14 @@ class ToolExecutor:
     def __init__(self, on_tool_start: Callable[[ToolCall, dict], None] | None = None) -> None:
         self._on_tool_start = on_tool_start
 
-    def offered_tools(
-        self, tools: tuple[BaseTool, ...], *, schema_byte_limit: int = 8_192,
-    ) -> tuple[BaseTool, ...]:
+    def offered_tools(self, tools: tuple[BaseTool, ...], *, schema_byte_limit: int = 8_192) -> tuple[BaseTool, ...]:
         if isinstance(schema_byte_limit, bool) or not isinstance(schema_byte_limit, int) or schema_byte_limit < 1:
             raise ValueError("schema_byte_limit must be a positive integer.")
-
         visible: list[BaseTool] = []
         for tool in tools:
             try:
                 _validated_tool(tool)
-                candidate = (*visible, tool)
-                if schema_size(candidate) <= schema_byte_limit:
+                if schema_size((*visible, tool)) <= schema_byte_limit:
                     visible.append(tool)
             except (ToolFailure, TypeError, ValueError, RecursionError):
                 continue
@@ -199,8 +169,7 @@ class ToolExecutor:
             tool = next((candidate for candidate in offered if candidate.name == call.name), None)
             if tool is None:
                 raise ToolFailure("TOOL_NOT_OFFERED", "This tool was not offered in this request.")
-            validator = _validated_tool(tool)
-            arguments = _validate_arguments(call.arguments, tool, validator)
+            arguments = _validate_arguments(call.arguments, tool, _validated_tool(tool))
             run = partial(tool.execute, arguments)
             action = tool.approval(arguments, checkpoint)
             if tool.requires_approval or action is not None:
@@ -208,16 +177,14 @@ class ToolExecutor:
                 if not preview.strip() or len(preview.encode("utf-8")) > _MAX_RESULT_CHARS:
                     raise ToolFailure("APPROVAL_PREVIEW_INVALID", "无法完整展示该操作，请缩小操作范围。")
                 checkpoint()
-                elevated = bool(getattr(action, "elevated", False))
-                kind = str(getattr(action, "kind", "tool"))
                 return PendingApproval(
                     call,
                     f"{tool.name}\n{preview}",
                     action.execute if action is not None else run,
                     arguments,
                     self._on_tool_start,
-                    kind=kind,
-                    elevated=elevated,
+                    kind=str(getattr(action, "kind", "tool")),
+                    elevated=bool(getattr(action, "elevated", False)),
                 )
             return self._run(call, run, checkpoint, arguments)
         except ClarificationPause as pause:
@@ -225,9 +192,7 @@ class ToolExecutor:
         except Exception as error:
             return _failure(call, error)
 
-    def resume(
-        self, pending: PendingApproval, approved: bool, checkpoint: Callable[[], None],
-    ) -> ToolResult:
+    def resume(self, pending: PendingApproval, approved: bool, checkpoint: Callable[[], None]) -> ToolResult:
         if pending._resolved:
             return ToolResult(pending.call.call_id, "这项审批已经处理。", "APPROVAL_RESOLVED")
         pending._resolved = True

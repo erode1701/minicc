@@ -5,7 +5,9 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 import ctypes
 from dataclasses import dataclass
+import difflib
 import errno
+import fnmatch
 import hashlib
 import os
 from pathlib import Path
@@ -47,6 +49,27 @@ _SKIP_DIRECTORIES = {
 }
 
 
+def diff_preview(before: str, after: str, path: str, label: str = "写入") -> str:
+    preview = "".join(
+        difflib.unified_diff(
+            before.splitlines(keepends=True),
+            after.splitlines(keepends=True),
+            fromfile=f"a/{path}",
+            tofile=f"b/{path}",
+        )
+    )
+    if len(preview.encode("utf-8")) > 8_000:
+        raise WorkspaceError("PREVIEW_TOO_LARGE", f"{label}预览太长，请缩小修改范围。")
+    return preview or f"将创建空文件：{path}"
+
+
+def glob_matches(path: str, base_parts: tuple[str, ...], pattern: str) -> bool:
+    parts = tuple(path.split("/"))
+    relative = "/".join(parts[len(base_parts) :]) if parts[: len(base_parts)] == base_parts else path
+    patterns = (pattern, pattern[3:]) if pattern.startswith("**/") else (pattern,)
+    return any(fnmatch.fnmatchcase(candidate, item) for candidate in (path, relative) for item in patterns)
+
+
 class Workspace:
     """A resolved workspace root with descriptor-relative file operations."""
 
@@ -76,10 +99,8 @@ class Workspace:
             lowered = part.lower()
             if (
                 lowered in _BLOCKED
-                or lowered.startswith("credential")
-                or lowered.startswith("secret")
+                or lowered.startswith(("credential", "secret", ".env."))
                 or lowered == ".env"
-                or lowered.startswith(".env.")
                 or lowered.endswith(_BLOCKED_SUFFIXES)
             ):
                 raise WorkspaceError("ACCESS_DENIED", "该工作区路径受保护。")
@@ -88,14 +109,11 @@ class Workspace:
     def display(self, parts: tuple[str, ...]) -> str:
         return "/".join(parts) or "."
 
-    def _open_root(self) -> int:
+    def _open_directory(self, parts: tuple[str, ...], *, create_missing: bool = False) -> int:
         try:
-            return os.open(self.root, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+            fd = os.open(self.root, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
         except OSError as error:
             raise self._map_error(error, ".") from error
-
-    def _open_directory(self, parts: tuple[str, ...], *, create_missing: bool = False) -> int:
-        fd = self._open_root()
         try:
             for part in parts:
                 if create_missing:
@@ -103,11 +121,7 @@ class Workspace:
                         os.mkdir(part, 0o755, dir_fd=fd)
                     except FileExistsError:
                         pass
-                child = os.open(
-                    part,
-                    os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC,
-                    dir_fd=fd,
-                )
+                child = os.open(part, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=fd)
                 os.close(fd)
                 fd = child
             return fd
@@ -154,16 +168,13 @@ class Workspace:
                 raise WorkspaceError("TOO_LARGE", f"文件超过 {_MAX_FILE_BYTES} 字节上限。")
             chunks: list[bytes] = []
             total = 0
-            while True:
-                chunk = os.read(fd, _READ_CHUNK)
-                if not chunk:
-                    break
+            while chunk := os.read(fd, _READ_CHUNK):
                 total += len(chunk)
                 if total > _MAX_FILE_BYTES:
                     raise WorkspaceError("TOO_LARGE", f"文件超过 {_MAX_FILE_BYTES} 字节上限。")
                 chunks.append(chunk)
+            data = b"".join(chunks)
             try:
-                data = b"".join(chunks)
                 text = data.decode("utf-8")
             except UnicodeDecodeError as error:
                 raise WorkspaceError("NOT_TEXT", "文件不是 UTF-8 文本。") from error
@@ -210,16 +221,25 @@ class Workspace:
             if current.identity != expected_identity or current.digest != expected_digest:
                 raise WorkspaceError("FILE_CHANGED", "文件在审批后发生变化，已取消写入。")
             self._publish(
-                parent,
-                leaf,
-                content,
-                checkpoint,
-                replace=True,
-                expected_identity=expected_identity,
-                expected_digest=expected_digest,
+                parent, leaf, content, checkpoint, replace=True,
+                expected_identity=expected_identity, expected_digest=expected_digest,
             )
         finally:
             os.close(parent)
+
+    def _rollback_swap(
+        self, parent: int, temporary: str, leaf: str, staged_identity: tuple[int, int], staged_digest: str,
+    ) -> bool:
+        """Attempt to swap back original file on race conflict; return True if temporary must be preserved."""
+        try:
+            current = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
+            if (current.st_dev, current.st_ino) != staged_identity:
+                return True
+            _exchange(parent, temporary, leaf)
+            rolled_back = self._snapshot_at(parent, temporary)
+            return rolled_back.identity != staged_identity or rolled_back.digest != staged_digest
+        except (OSError, WorkspaceError):
+            return True
 
     def _publish(
         self,
@@ -239,20 +259,14 @@ class Workspace:
         fd = -1
         preserve_temporary = False
         try:
-            fd = os.open(
-                temporary,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC,
-                0o600,
-                dir_fd=parent,
-            )
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC, 0o600, dir_fd=parent)
             view = memoryview(data)
             while view:
                 checkpoint()
-                written = os.write(fd, view)
-                view = view[written:]
+                view = view[os.write(fd, view) :]
             os.fsync(fd)
-            staged_metadata = os.fstat(fd)
-            staged_identity = (staged_metadata.st_dev, staged_metadata.st_ino)
+            staged_meta = os.fstat(fd)
+            staged_id = (staged_meta.st_dev, staged_meta.st_ino)
             staged_digest = hashlib.sha256(data).hexdigest()
             os.close(fd)
             fd = -1
@@ -263,28 +277,8 @@ class Workspace:
                     previous = self._snapshot_at(parent, temporary)
                 except WorkspaceError:
                     previous = None
-                if (
-                    previous is None
-                    or previous.identity != expected_identity
-                    or previous.digest != expected_digest
-                ):
-                    try:
-                        current = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
-                        if (current.st_dev, current.st_ino) == staged_identity:
-                            try:
-                                _exchange(parent, temporary, leaf)
-                                rolled_back = self._snapshot_at(parent, temporary)
-                                if (
-                                    rolled_back.identity != staged_identity
-                                    or rolled_back.digest != staged_digest
-                                ):
-                                    preserve_temporary = True
-                            except (OSError, WorkspaceError):
-                                preserve_temporary = True
-                        else:
-                            preserve_temporary = True
-                    except (OSError, WorkspaceError):
-                        preserve_temporary = True
+                if previous is None or previous.identity != expected_identity or previous.digest != expected_digest:
+                    preserve_temporary = self._rollback_swap(parent, temporary, leaf, staged_id, staged_digest)
                     detail = "文件在审批后发生变化，已取消写入。"
                     if preserve_temporary:
                         detail += f" 原文件副本保留在 {temporary}。"
@@ -305,21 +299,15 @@ class Workspace:
                 except OSError:
                     pass
 
-    def files(
-        self,
-        base: str = "",
-        checkpoint: Callable[[], None] = lambda: None,
-    ) -> Iterator[str]:
-        root_parts = self.parts(base, allow_root=True)
-        queue = [root_parts]
+    def files(self, base: str = "", checkpoint: Callable[[], None] = lambda: None) -> Iterator[str]:
+        queue = [self.parts(base, allow_root=True)]
         scanned = 0
         while queue and scanned < _MAX_SCAN_FILES:
             checkpoint()
             directory = queue.pop(0)
             fd = self._open_directory(directory)
             try:
-                names = sorted(os.listdir(fd))
-                for name in names:
+                for name in sorted(os.listdir(fd)):
                     checkpoint()
                     scanned += 1
                     if scanned > _MAX_SCAN_FILES:
@@ -327,13 +315,11 @@ class Workspace:
                     child = (*directory, name)
                     try:
                         self.parts(self.display(child))
-                        metadata = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                        mode = os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
                     except (OSError, WorkspaceError):
                         continue
-                    mode = metadata.st_mode
-                    if stat.S_ISDIR(mode):
-                        if name not in _SKIP_DIRECTORIES:
-                            queue.append(child)
+                    if stat.S_ISDIR(mode) and name not in _SKIP_DIRECTORIES:
+                        queue.append(child)
                     elif stat.S_ISREG(mode):
                         yield self.display(child)
             finally:
@@ -341,21 +327,17 @@ class Workspace:
 
 
 def _exchange(parent: int, left: str, right: str) -> None:
-    """Atomically swap two directory entries on supported local platforms."""
     libc = ctypes.CDLL(None, use_errno=True)
     try:
-        if sys.platform == "darwin":
-            rename = libc.renameatx_np
-        elif sys.platform.startswith("linux"):
-            rename = libc.renameat2
-        else:
-            raise WorkspaceError("ATOMIC_REPLACE_UNAVAILABLE", "当前平台不支持安全的原子文件交换。")
-    except AttributeError as error:
-        raise WorkspaceError("ATOMIC_REPLACE_UNAVAILABLE", "当前系统不支持安全的原子文件交换。") from error
+        rename = libc.renameatx_np if sys.platform == "darwin" else (libc.renameat2 if sys.platform.startswith("linux") else None)
+    except AttributeError:
+        rename = None
+    if rename is None:
+        raise WorkspaceError("ATOMIC_REPLACE_UNAVAILABLE", "当前平台不支持安全的原子文件交换。")
     rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
     rename.restype = ctypes.c_int
     if rename(parent, os.fsencode(left), parent, os.fsencode(right), 0x00000002) != 0:
-        error_number = ctypes.get_errno()
-        if error_number in {errno.ENOTSUP, errno.EINVAL, errno.ENOSYS}:
+        err = ctypes.get_errno()
+        if err in {errno.ENOTSUP, errno.EINVAL, errno.ENOSYS}:
             raise WorkspaceError("ATOMIC_REPLACE_UNAVAILABLE", "当前文件系统不支持安全的原子文件交换。")
-        raise OSError(error_number, os.strerror(error_number), right)
+        raise OSError(err, os.strerror(err), right)

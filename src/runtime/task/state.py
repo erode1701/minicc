@@ -43,12 +43,7 @@ class TaskState:
 
 
 class TaskStateStore:
-    _FIELDS = {
-        "requirement": "requirements",
-        "decision": "decisions",
-        "progress": "progress",
-        "open": "open_questions",
-    }
+    _FIELDS = {"requirement": "requirements", "decision": "decisions", "progress": "progress", "open": "open_questions"}
 
     def __init__(self, path: Path):
         self.path = path
@@ -65,10 +60,8 @@ class TaskStateStore:
         try:
             raw_steps = data.get("plan_steps", [])
             steps = [
-                PlanStep(title=item["title"], status=item.get("status", "pending"))
-                if isinstance(item, dict)
-                else PlanStep(title=str(item))
-                for item in (raw_steps if isinstance(raw_steps, list) else [])
+                PlanStep(title=i["title"], status=i.get("status", "pending")) if isinstance(i, dict) else PlanStep(title=str(i))
+                for i in (raw_steps if isinstance(raw_steps, list) else [])
             ]
             return TaskState(
                 goal=str(data.get("goal", "")),
@@ -85,30 +78,18 @@ class TaskStateStore:
             raise RuntimeError(f"任务状态格式无效：{self.path}") from error
 
     def set_goal(self, goal: str, *, verification_command: str | None = None) -> TaskState:
-        with file_lock(self.path):
-            state = self.load()
-            state.goal = goal.strip()
-            if verification_command is not None:
-                state.verification_command = verification_command.strip()
-            return self._save_unlocked(state)
+        return self.update_plan(goal=goal, verification_command=verification_command)
 
     def update_plan(
-        self,
-        *,
-        goal: str | None = None,
-        steps: list[dict] | None = None,
-        verification_command: str | None = None,
-        plan_approved: bool | None = None,
+        self, *, goal: str | None = None, steps: list[dict] | None = None,
+        verification_command: str | None = None, plan_approved: bool | None = None,
     ) -> TaskState:
         with file_lock(self.path):
             state = self.load()
             if goal is not None and goal.strip():
                 state.goal = goal.strip()
             if steps is not None:
-                state.plan_steps = [
-                    PlanStep(title=str(item.get("title", "")), status=str(item.get("status", "pending")))
-                    for item in steps
-                ]
+                state.plan_steps = [PlanStep(title=str(i.get("title", "")), status=str(i.get("status", "pending"))) for i in steps]
             if verification_command is not None:
                 state.verification_command = verification_command.strip()
             if plan_approved is not None:
@@ -121,14 +102,12 @@ class TaskStateStore:
             raise ValueError("请提供 requirement、decision、progress、open 类型及内容。")
         with file_lock(self.path):
             state = self.load()
-            values = getattr(state, field_name)
-            values.append(text.strip())
+            getattr(state, field_name).append(text.strip())
             return self._save_unlocked(state)
 
     def clear(self) -> None:
         with file_lock(self.path):
-            if self.path.exists():
-                self.path.unlink()
+            self.path.unlink(missing_ok=True)
 
     def _save_unlocked(self, state: TaskState) -> TaskState:
         state.updated_at = datetime.now(timezone.utc).isoformat()

@@ -8,10 +8,7 @@
 
 | 路径 | 职责 |
 | --- | --- |
-| [`src/harness/skills/models.py`](../../src/harness/skills/models.py) | `Skill` 数据类与 `SkillProvider` 协议。 |
-| [`src/harness/skills/state.py`](../../src/harness/skills/state.py) | `~/.minicc/skills.json` 全局与单项启停状态的带锁原子持久化。 |
-| [`src/harness/skills/registry.py`](../../src/harness/skills/registry.py) | `SKILL.md` 发现、YAML Frontmatter 解析、按需正文/包内资源读取及原子包安装。 |
-| [`src/harness/skills/matcher.py`](../../src/harness/skills/matcher.py) | 复用 `lexical.py` 对 Skill 名称、标签和描述做 BM25 + 可选本地向量混合排序。 |
+| [`src/harness/skills/registry.py`](../../src/harness/skills/registry.py) | `Skill` 数据契约、`SKILL.md` 发现、`PyYAML` Frontmatter 解析、BM25+向量混合匹配、`~/.minicc/skills.json` 启停持久化、按需正文/资源读取及原子安装。 |
 | [`src/harness/skills/marketplace.py`](../../src/harness/skills/marketplace.py) | SkillMD 在线公开目录只读搜索与包拉取、SHA-256 校验及重定向主机限制。 |
 | [`src/harness/skills/tool.py`](../../src/harness/skills/tool.py) | `search_skills`、`install_skill`（需 HITL 审批）与 `load_skill` 工具实现。 |
 

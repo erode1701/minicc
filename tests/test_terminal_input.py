@@ -111,6 +111,56 @@ class TerminalInputTests(TestCase):
                 pass
             os.waitpid(pid, 0)
 
+    def test_tui_approval_menu_ignores_stray_hotkeys_and_does_not_auto_approve_on_backspace(self):
+        from src.client.tui_selector import MenuItem, MenuOutcome, run_interactive_menu
+
+        pid, terminal = os.forkpty()
+        if pid == 0:
+            try:
+                items = [MenuItem("yes", "批准"), MenuItem("no", "拒绝")]
+                outcome = run_interactive_menu(
+                    title="高危提权审批",
+                    items_provider=lambda: items,
+                    footer_hints=(("Enter", "确认"), ("Esc", "拒绝")),
+                    on_key_action=lambda act, it, ix: (
+                        "__DETAIL__:preview" if act == "v" else (MenuOutcome(act, ix, it) if act in {"enter", "space"} else None)
+                    ),
+                )
+                chosen = outcome.item.key if outcome and outcome.item else "no"
+                print(f"\nAPPROVAL_CHOICE={chosen}", flush=True)
+            finally:
+                os._exit(0)
+
+        try:
+            output = bytearray()
+            deadline = time.monotonic() + 5
+            while "高危提权审批".encode("utf-8") not in output:
+                remaining = deadline - time.monotonic()
+                self.assertGreater(remaining, 0, "Approval menu did not appear")
+                readable, _, _ = select.select([terminal], [], [], remaining)
+                if readable:
+                    output.extend(os.read(terminal, 4096))
+
+            # Send Backspace (\x7f), 'd', '0', 'e' (all must be ignored!), then 'q' to reject
+            os.write(terminal, b"\x7fd0eq")
+            while b"APPROVAL_CHOICE=" not in output:
+                remaining = deadline - time.monotonic()
+                self.assertGreater(remaining, 0, "Approval menu did not exit cleanly")
+                readable, _, _ = select.select([terminal], [], [], remaining)
+                if readable:
+                    try:
+                        output.extend(os.read(terminal, 4096))
+                    except OSError:
+                        break
+
+            self.assertIn("APPROVAL_CHOICE=no", output.decode("utf-8", errors="replace"))
+        finally:
+            try:
+                os.close(terminal)
+            except OSError:
+                pass
+            os.waitpid(pid, 0)
+
     def test_slash_command_completer_suggests_commands_with_descriptions(self):
         from prompt_toolkit.document import Document
         from src.client.tui_selector import SlashCommandCompleter

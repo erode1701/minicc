@@ -17,6 +17,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 _API = "https://api.skillmd.com"
 _ID_PART = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 _MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+JsonRequest = Callable[[str], dict]
 
 
 @dataclass(frozen=True)
@@ -33,117 +34,23 @@ class SkillSearchResult:
     url: str
 
 
-JsonRequest = Callable[[str], dict]
-
-
-class SkillsCatalogClient:
-    """Search and fetch public Skill packages without invoking an installer CLI."""
-
-    def __init__(self, *, request_json: JsonRequest | None = None) -> None:
-        self._request_json = request_json or _request_json
-
-    def search(self, query: str, *, limit: int = 5) -> tuple[SkillSearchResult, ...]:
-        if not isinstance(query, str) or len(query.strip()) < 2:
-            raise ValueError("Skill search query must contain at least two characters.")
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 10:
-            raise ValueError("Skill search limit must be between 1 and 10.")
-        url = f"{_API}/v1/search?{urlencode({'q': query.strip(), 'limit': limit})}"
-        response = _request_with_retry(self._request_json, url)
-        rows = response.get("items") if isinstance(response, dict) else None
-        if not isinstance(rows, list):
-            raise RuntimeError("Skills catalog returned an invalid search response.")
-        results: list[SkillSearchResult] = []
-        for row in rows[:limit]:
-            if not isinstance(row, dict):
-                continue
-            skill_id = row.get("slug")
-            name = row.get("title")
-            if not isinstance(skill_id, str) or not _valid_skill_id(skill_id):
-                continue
-            if row.get("type") != "single":
-                continue
-            if not isinstance(name, str) or not name.strip():
-                continue
-            description = row.get("description")
-            if not isinstance(description, str):
-                description = ""
-            agents = row.get("agents")
-            category = row.get("category")
-            rating, rating_count = row.get("avg_rating", 0), row.get("rating_count", 0)
-            if isinstance(rating, bool) or not isinstance(rating, (int, float)) or not math.isfinite(rating):
-                rating = 0
-            if isinstance(rating_count, bool) or not isinstance(rating_count, int) or rating_count < 0:
-                rating_count = 0
-            owner = skill_id.split("/", 1)[0]
-            results.append(
-                SkillSearchResult(
-                    skill_id,
-                    name.strip(),
-                    description.strip(),
-                    owner,
-                    bool(row.get("verified")),
-                    agents if isinstance(agents, str) else "",
-                    category if isinstance(category, str) else "",
-                    float(rating),
-                    rating_count,
-                    f"https://skillmd.com/skills/{skill_id}.md",
-                )
-            )
-        return tuple(results)
-
-    def fetch(self, skill_id: str) -> dict[str, str]:
-        if not _valid_skill_id(skill_id):
-            raise ValueError("Skill ID must come from a Skills catalog search result.")
-        path = "/".join(quote(part, safe="") for part in skill_id.split("/"))
-        detail = _request_with_retry(self._request_json, f"{_API}/v1/skills/{path}")
-        if not isinstance(detail, dict) or detail.get("slug") != skill_id:
-            raise RuntimeError("Skills catalog returned a different Skill than requested.")
-        if detail.get("type") not in {None, "single"}:
-            raise RuntimeError("Only individual Skills can be installed.")
-        bundle = _request_with_retry(self._request_json, f"{_API}/api/skills/{path}/bundle?format=json")
-        if not isinstance(bundle, dict) or bundle.get("slug") != skill_id:
-            raise RuntimeError("Skills catalog returned a different Skill package than requested.")
-        rows = bundle.get("files")
-        if not isinstance(rows, list):
-            raise RuntimeError("This catalog entry has no downloadable Skill package.")
-        if len(rows) > 128:
-            raise RuntimeError("Skill package contains too many files.")
-        files: dict[str, str] = {}
-        for row in rows:
-            if not isinstance(row, dict):
-                raise RuntimeError("Skills catalog returned an invalid package file.")
-            file_path, encoded = row.get("path"), row.get("content_base64")
-            if not isinstance(file_path, str) or not isinstance(encoded, str):
-                raise RuntimeError("Skill package files must contain inline UTF-8 text.")
-            if file_path in files:
-                raise RuntimeError("Skill package contains duplicate file paths.")
-            try:
-                raw = base64.b64decode(encoded, validate=True)
-                contents = raw.decode("utf-8")
-            except (ValueError, UnicodeDecodeError) as error:
-                raise RuntimeError("Skill package contains invalid base64 or non-UTF-8 content.") from error
-            digest = row.get("sha256")
-            if digest is not None and (not isinstance(digest, str) or hashlib.sha256(raw).hexdigest() != digest):
-                raise RuntimeError("Skill package file failed its SHA-256 check.")
-            files[file_path] = contents
-        if "SKILL.md" not in files:
-            raise RuntimeError("Skill package is missing SKILL.md.")
-        return files
-
-
 def _valid_skill_id(skill_id: str) -> bool:
-    if not isinstance(skill_id, str):
-        return False
-    parts = skill_id.split("/")
-    return len(parts) == 2 and all(_ID_PART.fullmatch(part) and part not in {".", ".."} for part in parts)
+    parts = skill_id.split("/") if isinstance(skill_id, str) else []
+    return len(parts) == 2 and all(_ID_PART.fullmatch(p) and p not in {".", ".."} for p in parts)
+
+
+class _CatalogRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, request, file, code, message, headers, new_url):
+        target = urlsplit(new_url)
+        if target.scheme != "https" or target.hostname != "api.skillmd.com" or target.port not in {None, 443}:
+            raise HTTPError(request.full_url, code, "Skill catalog redirected outside its API host.", headers, file)
+        return super().redirect_request(request, file, code, message, headers, new_url)
 
 
 def _request_json(url: str) -> dict:
     request = Request(url, headers={"Accept": "application/json", "User-Agent": "MiniCC"})
-    opener = build_opener(_CatalogRedirectHandler())
-    timeout = 30 if "/bundle?" in url else 20
-    with opener.open(request, timeout=timeout) as response:
-        raw = response.read(_MAX_RESPONSE_BYTES + 1)
+    with build_opener(_CatalogRedirectHandler()).open(request, timeout=30 if "/bundle?" in url else 20) as resp:
+        raw = resp.read(_MAX_RESPONSE_BYTES + 1)
     if len(raw) > _MAX_RESPONSE_BYTES:
         raise RuntimeError("Skills catalog response exceeds 5 MB.")
     try:
@@ -155,7 +62,7 @@ def _request_json(url: str) -> dict:
     return value
 
 
-def _request_with_retry(requester: JsonRequest, url: str) -> dict:
+def _retry(requester: JsonRequest, url: str) -> dict:
     for attempt in range(2):
         try:
             return requester(url)
@@ -169,9 +76,65 @@ def _request_with_retry(requester: JsonRequest, url: str) -> dict:
     raise RuntimeError("Skills catalog request failed after retry.")
 
 
-class _CatalogRedirectHandler(HTTPRedirectHandler):
-    def redirect_request(self, request, file, code, message, headers, new_url):
-        target = urlsplit(new_url)
-        if target.scheme != "https" or target.hostname != "api.skillmd.com" or target.port not in {None, 443}:
-            raise HTTPError(request.full_url, code, "Skill catalog redirected outside its API host.", headers, file)
-        return super().redirect_request(request, file, code, message, headers, new_url)
+class SkillsCatalogClient:
+    """Search and fetch public Skill packages without invoking an installer CLI."""
+
+    def __init__(self, *, request_json: JsonRequest | None = None) -> None:
+        self._request_json = request_json or _request_json
+
+    def search(self, query: str, *, limit: int = 5) -> tuple[SkillSearchResult, ...]:
+        if not isinstance(query, str) or len(query.strip()) < 2:
+            raise ValueError("Skill search query must contain at least two characters.")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 10:
+            raise ValueError("Skill search limit must be between 1 and 10.")
+        response = _retry(self._request_json, f"{_API}/v1/search?{urlencode({'q': query.strip(), 'limit': limit})}")
+        rows = response.get("items") if isinstance(response, dict) else None
+        if not isinstance(rows, list):
+            raise RuntimeError("Skills catalog returned an invalid search response.")
+        results: list[SkillSearchResult] = []
+        for row in rows[:limit]:
+            if not isinstance(row, dict) or row.get("type") != "single":
+                continue
+            sid, name = row.get("slug"), row.get("title")
+            if not _valid_skill_id(sid) or not isinstance(name, str) or not name.strip():
+                continue
+            rating, count = row.get("avg_rating", 0), row.get("rating_count", 0)
+            rating = float(rating) if not isinstance(rating, bool) and isinstance(rating, (int, float)) and math.isfinite(rating) else 0.0
+            count = count if not isinstance(count, bool) and isinstance(count, int) and count >= 0 else 0
+            results.append(SkillSearchResult(
+                sid, name.strip(), str(row.get("description") or "").strip(), sid.split("/", 1)[0],
+                bool(row.get("verified")), row["agents"] if isinstance(row.get("agents"), str) else "",
+                row["category"] if isinstance(row.get("category"), str) else "", rating, count,
+                f"https://skillmd.com/skills/{sid}.md",
+            ))
+        return tuple(results)
+
+    def fetch(self, skill_id: str) -> dict[str, str]:
+        if not _valid_skill_id(skill_id):
+            raise ValueError("Skill ID must come from a Skills catalog search result.")
+        path = "/".join(quote(part, safe="") for part in skill_id.split("/"))
+        detail = _retry(self._request_json, f"{_API}/v1/skills/{path}")
+        if not isinstance(detail, dict) or detail.get("slug") != skill_id or detail.get("type") not in {None, "single"}:
+            raise RuntimeError("Skills catalog returned an invalid or unsupported Skill.")
+        bundle = _retry(self._request_json, f"{_API}/api/skills/{path}/bundle?format=json")
+        rows = bundle.get("files") if isinstance(bundle, dict) and bundle.get("slug") == skill_id else None
+        if not isinstance(rows, list) or len(rows) > 128:
+            raise RuntimeError("Invalid or oversized downloadable Skill package.")
+        files: dict[str, str] = {}
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("path"), str) or not isinstance(row.get("content_base64"), str):
+                raise RuntimeError("Skill package files must contain inline UTF-8 text.")
+            if row["path"] in files:
+                raise RuntimeError("Skill package contains duplicate file paths.")
+            try:
+                raw = base64.b64decode(row["content_base64"], validate=True)
+                contents = raw.decode("utf-8")
+            except (ValueError, UnicodeDecodeError) as error:
+                raise RuntimeError("Skill package contains invalid base64 or non-UTF-8 content.") from error
+            digest = row.get("sha256")
+            if digest is not None and (not isinstance(digest, str) or hashlib.sha256(raw).hexdigest() != digest):
+                raise RuntimeError("Skill package file failed its SHA-256 check.")
+            files[row["path"]] = contents
+        if "SKILL.md" not in files:
+            raise RuntimeError("Skill package is missing SKILL.md.")
+        return files

@@ -27,6 +27,10 @@
 5. **抽取公共检索层与修复已发现 Bug**：
    - `src/harness/retrieval/lexical.py` 统一 `jieba`（静默日志）、BM25 与余弦相似度。
    - 修复 `approved_calls` 误杀同一测试命令、`Memory` 跨类别取代（允许 `user_correction` 取代 `user_preference`）、`install_skill` 审批、`Workspace.create` 自动建子目录及 `load_skill` 截断问题。
+6. **全栈去冗瘦身升级（2026-12-01，精简 >30% 代码）**：
+   - 将 `state_root()` 与通用启停集合读写下沉至 `src/adapters/storage/json_file.py`，解除 `adapters` 对 `harness/memory` 的反向依赖，合并移除 `skills/state.py`、`ToolStateStore`、`McpStateStore`、`memory/tokenization.py`、`memory/retrieval.py`、`skills/models.py`、`skills/matcher.py` 及早期 XDG 目录一次性迁移逻辑。
+   - 将 `ChatSession._rehydrated_driver` 收口至 `run_turn(..., resume_pause=...)` 单一状态机（先无副作用 `yield` 挂起项，用户恢复时动态求值工具集），消除双套工具执行循环。
+   - 用禁用 YAML Alias 展开的 `_NoAliasSafeLoader`（`PyYAML`）替代 110 行手写 YAML 子集解析器，在 `tools/base.py` 用通用 `ApprovalSpec` 替代 6 个重复的私有审批包装类，并单轨化重构 `terminal_chat.py` 斜杠命令与 TUI 按键确认边界。
 
 ## 证据与后续
 

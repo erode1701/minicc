@@ -1,4 +1,4 @@
-"""Core ReAct agent loop with generator-based HITL pauses, smart deduplication, and turn budgets."""
+"""Core ReAct agent loop with generator-based HITL pauses, checkpoint resume, and turn budgets."""
 
 from __future__ import annotations
 
@@ -9,12 +9,7 @@ from typing import Any, Literal, TypedDict
 from uuid import uuid4
 
 from src.harness.tools.base import BaseTool, ToolCall, ToolResult, ToolTimeout
-from src.harness.tools.executor import (
-    PendingApproval,
-    PendingClarification,
-    ToolExecutor,
-    fingerprint_arguments,
-)
+from src.harness.tools.executor import PendingApproval, PendingClarification, ToolExecutor, fingerprint_arguments
 from src.harness.tools.registry import ToolRegistry
 
 
@@ -87,8 +82,7 @@ _TOOL_APPROVAL_POLICY = (
     "Default 模式下获批前不得声称副作用已执行，也不得绕过宿主权限策略。"
     "仅当用户明确提出查找或安装 Skill 时，才调用 search_skills；只有用户明确要求安装时才调用 install_skill，安装后再用 load_skill 读取。"
     "不要自动扫描其他 Agent 的本地目录，也不要自动执行已安装 Skill 中的脚本。"
-    "memory_remember 按工具说明自动记录有长期价值的信息；memory_search 用于自动召回之外的定向查询。"
-    "普通闲聊不要写入记忆。"
+    "memory_remember 按工具说明自动记录有长期价值的信息；memory_search 用于自动召回之外的定向查询。普通闲聊不要写入记忆。"
 )
 
 
@@ -108,10 +102,6 @@ class TurnRecord:
     context_traces: list[dict] = field(default_factory=list)
 
 
-def _fingerprint(call: ToolCall) -> tuple[str, str]:
-    return call.name, fingerprint_arguments(call.arguments)
-
-
 def run_turn(
     history: list[Message],
     turn: TurnRecord,
@@ -123,6 +113,7 @@ def run_turn(
     assemble_context: Callable[[list[Message], tuple[BaseTool, ...]], tuple[list[Message], dict]] | None = None,
     approval_policy: Callable[[], str] | None = None,
     mode: str = "normal",
+    resume_pause: TurnPause | None = None,
 ) -> TurnDriver:
     deadline = monotonic() + limits.seconds
 
@@ -138,77 +129,47 @@ def run_turn(
         return decision
 
     executor = ToolExecutor(on_tool_start)
-    available = executor.offered_tools(registry.all(mode=mode)) if registry is not None else ()
-    seen_ids: set[str] = {
-        call.call_id
-        for message in turn.messages
-        for call in message.get("tool_calls", ())
-    }
+    available_tools = lambda: executor.offered_tools(registry.all(mode=mode)) if registry is not None else ()
+    seen_ids: set[str] = {c.call_id for m in turn.messages for c in m.get("tool_calls", ())}
     denied: set[tuple[str, str]] = set()
-    # Track active approved file mutations; running bash or modifying another file clears stale lockouts
-    # so "run test -> edit code -> run same test again" works naturally.
     active_approved_writes: set[tuple[str, str]] = set()
-    attempts = sum(1 for message in turn.messages if message["role"] == "tool")
-    last_call = None
-    last_result = None
+    attempts = sum(1 for m in turn.messages if m["role"] == "tool")
+    last_call: tuple[str, str] | None = None
+    last_result: str | None = None
     repeats = 0
 
-    while turn.model_requests < limits.requests:
-        final_only = attempts >= limits.tool_attempts or turn.model_requests == limits.requests - 1
-        offered = () if final_only else available
-        messages = [
-            *([{"role": "system", "content": _TOOL_APPROVAL_POLICY}] if registry is not None else []),
-            *history,
-            *turn.messages,
-        ]
-        if final_only and registry is not None:
-            messages.append({"role": "user", "content": "本轮工具阶段已结束。请根据已有结果报告进展和未完成事项。"})
-        trace = {}
-        if assemble_context is not None:
-            messages, trace = assemble_context(messages, offered)
-            turn.context_traces.append(trace)
-        try:
-            checkpoint()
-            turn.model_requests += 1
-            reply = complete(messages, offered, min(60, max(0.001, deadline - monotonic())))
-            if reply.usage is not None:
-                turn.usage.append(reply.usage)
-                if trace:
-                    trace["model"] = reply.usage.model
-                    trace["actual_input_tokens"] = reply.usage.input_tokens
-                    trace["actual_output_tokens"] = reply.usage.output_tokens
-                    trace["cached_input_tokens"] = reply.usage.cached_input_tokens
-                    trace["tool_schema_bytes"] = reply.usage.tool_schema_bytes
-            if trace and callable(trace.get("_record")):
-                trace.pop("_record")(trace)
-            checkpoint()
-        except ToolTimeout:
-            if trace and callable(trace.get("_record")):
-                trace.pop("_record")(trace)
-            return "本轮已达到执行时间上限。已完成的工具结果已保留。"
-        except ModelRequestError as error:
-            if trace and callable(trace.get("_record")):
-                trace.pop("_record")(trace)
-            if final_only:
-                return f"本轮停止。{error}已完成的工具结果已保留。"
-            yield from pause(RetryRequest(str(error)))
-            continue
-
-        if not reply.calls:
-            if not isinstance(reply.content, str) or not reply.content.strip():
-                raise ValueError("模型没有返回可显示的回复。")
-            return reply.content
-        if final_only or registry is None:
-            return "本轮已达到工具预算上限。已完成的工具结果已保留。"
-
-        batch_ids = {call.call_id for call in reply.calls}
-        if "" in batch_ids or len(batch_ids) != len(reply.calls) or seen_ids & batch_ids:
-            raise ValueError("模型返回了无效或重复的工具调用 ID，本轮已停止。")
-        seen_ids.update(batch_ids)
-        turn.messages.append({"role": "assistant", "content": reply.content, "tool_calls": reply.calls})
+    def record_outcome(call: ToolCall, key: tuple[str, str], same_call: bool, outcome: ToolResult) -> bool:
+        nonlocal last_call, last_result, repeats
         timed_out = False
-        for call in reply.calls:
-            key = _fingerprint(call)
+        if outcome.error_code == "APPROVAL_DENIED":
+            denied.add(key)
+        elif outcome.error_code == "TURN_TIMEOUT":
+            timed_out = True
+        elif outcome.error_code is None:
+            if call.name in {"write", "edit"}:
+                active_approved_writes.add(key)
+            elif call.name == "bash":
+                active_approved_writes.clear()
+
+        result = outcome.model_content()
+        if not (same_call and repeats >= 3):
+            repeats = repeats + 1 if same_call and result == last_result else 1
+            last_call, last_result = key, result
+        if repeats == 3 and result == last_result and not result.startswith("[REPEATED_CALL]"):
+            result += "\n该调用已多次得到相同结果，请换一种做法。"
+        if on_tool_result is not None:
+            try:
+                on_tool_result(call, outcome)
+            except Exception:
+                pass
+        turn.messages.append({"role": "tool", "content": result, "call_id": outcome.call_id})
+        return timed_out
+
+    def execute_batch(calls: tuple[ToolCall, ...], offered: tuple[BaseTool, ...]) -> Generator[TurnPause, Any, bool]:
+        nonlocal attempts
+        timed_out = False
+        for call in calls:
+            key = (call.name, fingerprint_arguments(call.arguments))
             same_call = key == last_call
             if monotonic() >= deadline:
                 outcome = ToolResult(call.call_id, "本轮已达到执行时间上限。", "TURN_TIMEOUT")
@@ -224,29 +185,16 @@ def run_turn(
                     outcome = ToolResult(call.call_id, "相同调用多次没有新结果。请换一种做法。", "REPEATED_CALL")
                 else:
                     step = executor.execute(call, offered, checkpoint)
+                    policy = approval_policy() if approval_policy is not None else "ask"
                     if isinstance(step, PendingApproval):
-                        policy = approval_policy() if approval_policy is not None else "ask"
-                        # Elevated requests (e.g. allow_unsandboxed=True or plan confirmation) always require explicit ask in interactive mode
-                        if step.elevated or step.kind == "plan":
-                            if policy == "deny":
-                                approved = False
-                            else:
-                                decision = yield from pause(
-                                    ApprovalRequest(step.call, step.preview, kind=step.kind, elevated=step.elevated)
-                                )
-                                approved = decision is True
-                        elif policy == "approve":
-                            approved = True
-                        elif policy == "deny":
-                            approved = False
+                        if (step.elevated or step.kind == "plan") and policy != "deny":
+                            approved = (yield from pause(ApprovalRequest(step.call, step.preview, step.kind, step.elevated))) is True
+                        elif policy in {"approve", "deny"}:
+                            approved = policy == "approve"
                         else:
-                            decision = yield from pause(
-                                ApprovalRequest(step.call, step.preview, kind=step.kind, elevated=step.elevated)
-                            )
-                            approved = decision is True
+                            approved = (yield from pause(ApprovalRequest(step.call, step.preview, step.kind, step.elevated))) is True
                         outcome = executor.resume(step, approved, checkpoint)
                     elif isinstance(step, PendingClarification):
-                        policy = approval_policy() if approval_policy is not None else "ask"
                         if policy == "deny":
                             outcome = ToolResult(
                                 call.call_id,
@@ -254,43 +202,98 @@ def run_turn(
                                 "CLARIFICATION_UNAVAILABLE",
                             )
                         else:
-                            answer = yield from pause(
-                                ClarificationRequest(
-                                    step.call,
-                                    step.question,
-                                    step.options,
-                                    step.allow_custom,
-                                )
-                            )
-                            outcome = executor.resume_clarification(step, str(answer or ""))
+                            ans = yield from pause(ClarificationRequest(step.call, step.question, step.options, step.allow_custom))
+                            outcome = executor.resume_clarification(step, str(ans or ""))
                     else:
                         outcome = step
-
-            if outcome.error_code == "APPROVAL_DENIED":
-                denied.add(key)
-            elif outcome.error_code == "TURN_TIMEOUT":
+            if record_outcome(call, key, same_call, outcome):
                 timed_out = True
-            elif outcome.error_code is None:
-                if call.name in {"write", "edit"}:
-                    active_approved_writes.add(key)
-                elif call.name == "bash":
-                    # Running a command may inspect or alter state; allow subsequent re-runs
-                    active_approved_writes.clear()
+        return timed_out
 
-            result = outcome.model_content()
-            if not (same_call and repeats >= 3):
-                repeats = repeats + 1 if same_call and result == last_result else 1
-                last_call, last_result = key, result
-            if repeats == 3 and result == last_result and not result.startswith("[REPEATED_CALL]"):
-                result += "\n该调用已多次得到相同结果，请换一种做法。"
-            if on_tool_result is not None:
-                try:
-                    on_tool_result(call, outcome)
-                except Exception:
-                    pass
-            turn.messages.append({"role": "tool", "content": result, "call_id": outcome.call_id})
+    if resume_pause is not None:
+        # Always yield first so checkpoint restoration during __init__ has zero side effects.
+        decision = yield from pause(resume_pause)
+        if isinstance(resume_pause, (ApprovalRequest, ClarificationRequest)):
+            offered_now = available_tools()
+            call = resume_pause.call
+            key = (call.name, fingerprint_arguments(call.arguments))
+            attempts += 1
+            if isinstance(resume_pause, ApprovalRequest):
+                if decision is not True:
+                    outcome = ToolResult(call.call_id, "用户拒绝了这个操作。请勿原样再次请求。", "APPROVAL_DENIED")
+                else:
+                    step = executor.execute(call, offered_now, checkpoint)
+                    outcome = executor.resume(step, True, checkpoint) if isinstance(step, PendingApproval) else step
+            else:
+                cleaned = str(decision or "").strip()
+                outcome = (
+                    ToolResult(call.call_id, f"用户回答：{cleaned}")
+                    if cleaned else ToolResult(call.call_id, "用户未提供回答。", "CLARIFICATION_EMPTY")
+                )
+            if record_outcome(call, key, key == last_call, outcome):
+                return "本轮已达到执行时间上限。已完成的工具结果已保留。"
+            answered = {m["call_id"] for m in turn.messages if m["role"] == "tool"}
+            last_asst = next((m for m in reversed(turn.messages) if m["role"] == "assistant"), None)
+            rest_calls = tuple(c for c in (last_asst.get("tool_calls", ()) if last_asst else ()) if c.call_id not in answered)
+            if rest_calls and (yield from execute_batch(rest_calls, offered_now)):
+                return "本轮已达到执行时间上限。已完成的工具结果已保留。"
 
-        if timed_out:
+    while turn.model_requests < limits.requests:
+        final_only = attempts >= limits.tool_attempts or turn.model_requests == limits.requests - 1
+        offered = () if final_only else available_tools()
+        messages: list[Message] = [
+            *([{"role": "system", "content": _TOOL_APPROVAL_POLICY}] if registry is not None else []),
+            *history,
+            *turn.messages,
+        ]
+        if final_only and registry is not None:
+            messages.append({"role": "user", "content": "本轮工具阶段已结束。请根据已有结果报告进展和未完成事项。"})
+        trace: dict = {}
+        if assemble_context is not None:
+            messages, trace = assemble_context(messages, offered)
+            turn.context_traces.append(trace)
+        try:
+            checkpoint()
+            turn.model_requests += 1
+            reply = complete(messages, offered, min(60, max(0.001, deadline - monotonic())))
+            if reply.usage is not None:
+                turn.usage.append(reply.usage)
+                if trace:
+                    trace.update(
+                        model=reply.usage.model,
+                        actual_input_tokens=reply.usage.input_tokens,
+                        actual_output_tokens=reply.usage.output_tokens,
+                        cached_input_tokens=reply.usage.cached_input_tokens,
+                        tool_schema_bytes=reply.usage.tool_schema_bytes,
+                    )
+            if callable(rec := trace.pop("_record", None)):
+                rec(trace)
+            checkpoint()
+        except ToolTimeout:
+            if callable(rec := trace.pop("_record", None)):
+                rec(trace)
+            return "本轮已达到执行时间上限。已完成的工具结果已保留。"
+        except ModelRequestError as error:
+            if callable(rec := trace.pop("_record", None)):
+                rec(trace)
+            if final_only:
+                return f"本轮停止。{error}已完成的工具结果已保留。"
+            yield from pause(RetryRequest(str(error)))
+            continue
+
+        if not reply.calls:
+            if not isinstance(reply.content, str) or not reply.content.strip():
+                raise ValueError("模型没有返回可显示的回复。")
+            return reply.content
+        if final_only or registry is None:
+            return "本轮已达到工具预算上限。已完成的工具结果已保留。"
+
+        batch_ids = {c.call_id for c in reply.calls}
+        if "" in batch_ids or len(batch_ids) != len(reply.calls) or seen_ids & batch_ids:
+            raise ValueError("模型返回了无效或重复的工具调用 ID，本轮已停止。")
+        seen_ids.update(batch_ids)
+        turn.messages.append({"role": "assistant", "content": reply.content, "tool_calls": reply.calls})
+        if (yield from execute_batch(reply.calls, offered)):
             return "本轮已达到执行时间上限。已完成的工具结果已保留。"
 
     return "本轮已达到模型请求上限。"

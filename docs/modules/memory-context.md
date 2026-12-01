@@ -8,9 +8,9 @@
 
 | 路径 | 职责 |
 | --- | --- |
-| [`src/harness/retrieval/lexical.py`](../../src/harness/retrieval/lexical.py) | Memory 与 Skill 共享的 `jieba` 静默中文分词、BM25 打分与余弦相似度计算。 |
+| [`src/harness/retrieval/lexical.py`](../../src/harness/retrieval/lexical.py) | Memory 与 Skill 共享的 `jieba` 静默中文分词、语料 DF 统计、BM25 打分、向量混合融合与批量 Embedding 辅助算子。 |
 | [`src/harness/memory/store.py`](../../src/harness/memory/store.py) | 单命名空间（`global` 或 `project`）JSON 存储、关系状态机、跨类别纠错取代与敏感凭证过滤。 |
-| [`src/harness/memory/manager.py`](../../src/harness/memory/manager.py) | 全局/项目范围路由、可选本地向量生成与混合检索入口。 |
+| [`src/harness/memory/manager.py`](../../src/harness/memory/manager.py) | 全局/项目范围路由、`MemoryHit` / `rank_memories` 混合排序与可选本地向量生成入口。 |
 | [`src/harness/memory/remember_tool.py`](../../src/harness/memory/remember_tool.py) | `memory_remember` 与 `memory_search` 工具定义及来源可信度标记。 |
 | [`src/harness/context/assembler.py`](../../src/harness/context/assembler.py) | `ContextBudget`、`ContextAssembler`、分层选材、完整轮次压缩与 `context-traces.jsonl` 记录。 |
 | [`src/harness/context/prompt.py`](../../src/harness/context/prompt.py) | `AgentProfile` 与 `PromptCatalog` 角色系统提示词管理。 |
