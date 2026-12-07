@@ -9,7 +9,7 @@
 本契约定义 MiniCC 的顶层依赖装配入口（`app` 层）与本地终端交互界面（`client` 层）：
 
 1. **顶层依赖装配与生命周期收口（`src/app/chat.py`）**：解析 CLI 启动参数（`--chat-only`、`--mode`），加载 `models.json`，按五层单向依赖装配 `TaskStateStore`、`MemoryManager`、`SkillRegistry`、`ToolRegistry`、`McpManager`、`ContextAssembler`、`ChatSession` 与 `SubAgentRunner`，并在进程退出时通过 `finally` 确保关闭全部 MCP 子进程。
-2. **终端多轮对话与免 ID 交互面板（`src/client/terminal_chat.py`）**：渲染流式/分块状态面板、工具调用折叠摘要与详情检视器（`Ctrl+O` / `/expand`）、HITL 审批框/澄清提问框/重试提示，并提供面向 `/mode`、`/model`、`/hitl`、`/resume`、`/retry`、`/cancel`、`/new`、`/memory`、`/tools`、`/skill`、`/mcp`、`/task`、`/context` 的统一命令路由。
+2. **终端多轮对话与免 ID 交互面板（`src/client/terminal_chat.py`）**：支持基于 `on_text_delta` 的**实时流式逐字输出**（首字到达即刻渲染，避免干等整段回复与收尾重复打印）、工具调用折叠摘要与详情检视器（`Ctrl+O` / `/expand`）、HITL 审批框/澄清提问框/重试提示，并提供面向 `/mode`、`/model`、`/hitl`、`/resume`、`/retry`、`/cancel`、`/new`、`/memory`、`/tools`、`/skill`、`/mcp`、`/task`、`/context` 的统一命令路由。
 3. **键鼠一体 TUI 选择器与命令补全（`src/client/tui_selector.py`）**：在交互式 TTY 下提供支持 `↑`/`↓`、快捷键、鼠标点选与 `Esc` 取消的通用菜单（`run_interactive_menu`）以及 `/` 斜杠命令实时补全器（`SlashCommandCompleter`）。
 
 ### 2. 输入输出与状态流转契约
@@ -35,13 +35,13 @@
 
 | 源码路径 | 所属层 | 核心类 / 函数与真实职责 |
 | --- | --- | --- |
-| [`src/app/chat.py`](../../src/app/chat.py) | `app` | `main()`：CLI 参数解析、`models.json` 加载、全栈组件依赖注入装配（注册 `ForgetMemoryTool`、按 `ContextBudget.for_model()` 绑定模型级上下文预算、配置 `artifact_dir` 超长工具输出落盘目录）与 `McpManager` 退出清理。 |
-| [`src/client/terminal_chat.py`](../../src/client/terminal_chat.py) | `client` | `PermissionModeController`、`ToolLogEntry`、`ToolDisplayController`、`TerminalInput`、`choose_model()`、`show_result()`、`_safe_run_turn()`（运行中捕获 `Ctrl+C`/`KeyboardInterrupt` 调用 `session.request_cancel()` 单轮取消）、`run_terminal_chat()` 及 `/memory`、`/tools`、`/skill`、`/mcp`、`/task`、`/context` 管理入口。 |
+| [`src/app/chat.py`](../../src/app/chat.py) | `app` | `main()`：CLI 参数解析、`models.json` 加载、全栈组件依赖注入装配（注册 `ForgetMemoryTool`、`--chat-only` 模式下额外注册只读免审批联网工具 `WebSearchTool`/`WebFetchTool`、按 `ContextBudget.for_model()` 绑定模型级上下文预算、配置 `artifact_dir` 超长工具输出落盘目录）与 `McpManager` 退出清理。 |
+| [`src/client/terminal_chat.py`](../../src/client/terminal_chat.py) | `client` | `PermissionModeController`、`ToolLogEntry`、`ToolDisplayController`、`_StreamPrinter`（基于 `on_text_delta` 实时逐字流式渲染、工具/暂停前自动换行且收尾防重复打印）、`TerminalInput`、`choose_model()`、`show_result()`、`_safe_run_turn()`（运行中捕获 `Ctrl+C`/`KeyboardInterrupt` 调用 `session.request_cancel()` 单轮取消）、`run_terminal_chat()` 及 `/memory`、`/tools`、`/skill`、`/mcp`、`/task`、`/context` 管理入口。 |
 | [`src/client/tui_selector.py`](../../src/client/tui_selector.py) | `client` | `SlashCommandCompleter`、`MenuItem`、`MenuOutcome`、`is_interactive_tty()`、`transient_input()`、`run_interactive_menu()`：基于 `prompt_toolkit` 的 TUI 菜单与斜杠补全。 |
 
 ### 2. 验证与评测命令
 
 ```bash
-# 终端审批交互、权限模式切换、输入行边界与运行中 Ctrl+C 单轮取消单测
-.venv/bin/python -B -m unittest tests/test_terminal_approval.py tests/test_terminal_input.py tests/test_permission_mode.py tests/test_tool_resilience.py -v
+# 终端流式输出、审批交互、权限模式切换、输入行边界与运行中 Ctrl+C 单轮取消单测
+.venv/bin/python -B -m unittest tests/test_terminal_approval.py tests/test_terminal_input.py tests/test_permission_mode.py tests/test_tool_resilience.py tests/test_usability_and_web.py -v
 ```

@@ -193,7 +193,7 @@ def _show_info_lines(title: str, lines: list[str], read_input: Callable[[str], s
 def _summarize_tool_args(arguments: dict) -> str:
     if not arguments:
         return ""
-    for key in ("path", "command", "query", "pattern", "skill_id", "name", "question", "goal", "task"):
+    for key in ("path", "command", "query", "url", "pattern", "skill_id", "name", "question", "goal", "task"):
         if isinstance(arguments.get(key), str):
             val = " ".join(arguments[key].split())
             return f'{key}="{val[:45] + "..." if len(val) > 48 else val}"'
@@ -307,12 +307,53 @@ def _print_box(title: str, body: str, border: str, rich: bool, console: Console)
         print(f"\n╭─ {title} ─╮\n{body}\n╰{'─' * (len(title) + 8)}╯")
 
 
+class _StreamPrinter:
+    """Tracks live streamed text deltas for a turn and avoids duplicate printing on completion."""
+
+    def __init__(self, *, color: bool) -> None:
+        self._color = color
+        self._chunks: list[str] = []
+        self._active = False
+
+    def reset(self) -> None:
+        self._chunks.clear()
+        self._active = False
+
+    def on_delta(self, text: str) -> None:
+        if not text:
+            return
+        if not self._active:
+            self._active = True
+            sys.stdout.write("\x1b[1;36m✦ MiniCC ›\x1b[0m " if self._color else "MiniCC › ")
+        self._chunks.append(text)
+        sys.stdout.write(text)
+        sys.stdout.flush()
+
+    def flush_line(self) -> None:
+        if self._active:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+            self.reset()
+
+    def finish_if_matches(self, final_text: str) -> bool:
+        if not self._active:
+            return False
+        streamed = "".join(self._chunks)
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+        self.reset()
+        return streamed == final_text
+
+
 def show_result(
     session: ChatSession, result: str | TurnPause, *,
     permission_mode: PermissionModeController | None = None, read_input: Callable[[str], str] | None = None,
+    stream_printer: _StreamPrinter | None = None,
 ) -> None:
     console, rich = _console(), sys.stdout.isatty()
     while isinstance(result, (ApprovalRequest, ClarificationRequest)):
+        if stream_printer is not None:
+            stream_printer.flush_line()
         if isinstance(result, ApprovalRequest):
             preview = _printable(result.preview)
             title = "🚨 【高危提权审批】需要你的明确批准" if result.elevated else "🛡️ 需要你的批准"
@@ -396,11 +437,15 @@ def show_result(
                 print("请输入有效的选项编号或回答内容。")
 
     if isinstance(result, RetryRequest):
+        if stream_printer is not None:
+            stream_printer.flush_line()
         msg = f"{result.message}\n输入 /retry 从当前位置重试，或 /cancel 结束本轮。"
         if rich:
             _console(file=sys.stderr).print(Panel(Text(msg), title="[bold #f59e0b]⏸ 本轮暂停[/]", border_style="#f59e0b", box=box.ROUNDED))
         else:
             print(msg.replace("\n", " "), file=sys.stderr)
+    elif stream_printer is not None and stream_printer.finish_if_matches(result):
+        return
     elif rich:
         console.print(Panel(Markdown(_printable(result)), title="[bold #38bdf8]✦ MiniCC[/]", title_align="left", border_style="#3b82f6", box=box.ROUNDED, padding=(1, 2)))
     else:
@@ -416,11 +461,13 @@ def run_terminal_chat(
     color = terminal and "NO_COLOR" not in os.environ
     permission_mode = PermissionModeController()
     tool_display = ToolDisplayController(expanded=False)
+    stream_printer = _StreamPrinter(color=color)
     terminal_input = TerminalInput(permission_mode, active_model, models=models, mode_getter=lambda: session.mode, tool_display=tool_display) if terminal else None
     read_fn = terminal_input.read if terminal_input else None
     tools = tool_registry if tool_registry is not None else session.registry
     session.set_approval_policy(permission_mode.approval_policy if terminal else lambda: "deny")
-    session.set_tool_observer(lambda call, args: _print_tool_start(call, args, color=color, display=tool_display))
+    session.set_on_text_delta(stream_printer.on_delta)
+    session.set_tool_observer(lambda call, args: (stream_printer.flush_line(), _print_tool_start(call, args, color=color, display=tool_display)))
     session.set_tool_result_observer(lambda call, res: _print_tool_result(call, res, color=color, display=tool_display))
 
     if terminal:
@@ -485,19 +532,19 @@ def run_terminal_chat(
                 if extra_prompt:
                     if target_mode == "goal":
                         TaskStateStore(state_root() / "projects" / project_identity(Path.cwd()) / "task.json").set_goal(extra_prompt)
-                    _safe_run_turn(session, lambda: session.send(extra_prompt), permission_mode, read_fn, color)
+                    _safe_run_turn(session, lambda: session.send(extra_prompt), permission_mode, read_fn, color, stream_printer)
             elif cmd == "/resume":
                 if not session.has_pending_checkpoint or session.pending_pause is None:
                     print("当前没有挂起的断点轮次。")
                 else:
-                    _safe_run_turn(session, lambda: session.pending_pause, permission_mode, read_fn, color)  # type: ignore[arg-type]
+                    _safe_run_turn(session, lambda: session.pending_pause, permission_mode, read_fn, color, stream_printer)  # type: ignore[arg-type]
             elif cmd == "/memory":
                 _manage_memory(line, memory or MemoryManager(state_root(), project_identity(Path.cwd())), read_input=read_fn)
             elif cmd in {"/tools", "/tool"}:
                 _manage_tools(line, tools, read_input=read_fn)
             elif cmd == "/skill":
                 if prompt := _manage_skills(line, skill_registry, read_input=read_fn):
-                    _safe_run_turn(session, lambda: session.send(prompt), permission_mode, read_fn, color)
+                    _safe_run_turn(session, lambda: session.send(prompt), permission_mode, read_fn, color, stream_printer)
             elif cmd == "/mcp":
                 _manage_mcp(line, mcp_manager, tools, read_input=read_fn)
             elif cmd == "/hitl":
@@ -528,7 +575,7 @@ def run_terminal_chat(
             elif line.strip() == "/cancel":
                 print("当前轮次已结束。" if session.cancel() else "当前没有进行中的轮次。")
             else:
-                _safe_run_turn(session, lambda: session.retry() if line.strip() == "/retry" else session.send(line), permission_mode, read_fn, color)
+                _safe_run_turn(session, lambda: session.retry() if line.strip() == "/retry" else session.send(line), permission_mode, read_fn, color, stream_printer)
     except (EOFError, KeyboardInterrupt):
         session.cancel()
         if terminal:
@@ -537,17 +584,23 @@ def run_terminal_chat(
 
 def _safe_run_turn(
     session: ChatSession, starter: Callable[[], str | TurnPause], permission_mode: PermissionModeController,
-    read_fn: Callable[[str], str] | None, color: bool,
+    read_fn: Callable[[str], str] | None, color: bool, stream_printer: _StreamPrinter | None = None,
 ) -> None:
+    if stream_printer is not None:
+        stream_printer.reset()
     try:
-        show_result(session, starter(), permission_mode=permission_mode, read_input=read_fn)
+        show_result(session, starter(), permission_mode=permission_mode, read_input=read_fn, stream_printer=stream_printer)
     except KeyboardInterrupt:
+        if stream_printer is not None:
+            stream_printer.flush_line()
         session.request_cancel()
         if color:
             _console(file=sys.stderr).print("[bold #f59e0b]⏹ 已中断当前轮次。[/]")
         else:
             print("已中断当前轮次。", file=sys.stderr)
     except (ValueError, RuntimeError, OSError) as error:
+        if stream_printer is not None:
+            stream_printer.flush_line()
         if color:
             _console(file=sys.stderr).print(Panel(Text(str(error)), title="[bold #ef4444]本轮失败[/]", border_style="#ef4444", box=box.ROUNDED))
         else:

@@ -1,5 +1,8 @@
 {
   "default": "glm",
+  "memory_embeddings": {
+    "local_files_only": true
+  },
   "context_budget": {
     "context_window_tokens": 32768,
     "output_tokens": 4096,

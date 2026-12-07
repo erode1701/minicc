@@ -143,7 +143,7 @@ class VerifyRepoContractTests(TestCase):
             self.assertTrue(checks[key]["passed"], msg=f"Check {key} failed: {checks[key]}")
 
         self.assertEqual(checks["markdown_links"]["broken_links"], [])
-        self.assertEqual(checks["source_contract_mapping"]["total_src_files"], 37)
+        self.assertEqual(checks["source_contract_mapping"]["total_src_files"], 38)
         self.assertEqual(checks["source_contract_mapping"]["unmapped_files"], [])
         self.assertEqual(checks["architecture_and_budget"]["max_src_lines"], 8000)
         self.assertGreater(checks["architecture_and_budget"]["total_src_lines"], 0)

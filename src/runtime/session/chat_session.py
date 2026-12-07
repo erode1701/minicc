@@ -29,6 +29,7 @@ from src.harness.agent_loop.run_turn import (
     TurnLimits,
     TurnPause,
     TurnRecord,
+    invoke_complete,
     run_turn,
 )
 from src.harness.context.assembler import ContextAssembler
@@ -64,11 +65,13 @@ class ChatSession:
         mode: str = "normal",
         max_goal_rounds: int = 8,
         artifact_dir: Path | None = None,
+        on_text_delta: Callable[[str], None] | None = None,
     ) -> None:
         if mode not in SESSION_MODES:
             raise ValueError(f"运行模式必须是 {', '.join(sorted(SESSION_MODES))}。")
         self._complete, self._registry, self._limits = complete, registry, limits
         self._on_tool_start, self._on_tool_result, self._context = on_tool_start, on_tool_result, context
+        self._on_text_delta = on_text_delta
         self._history_path = history_path
         self._checkpoint_path = checkpoint_path or (history_path.parent / "checkpoint.json" if history_path else None)
         self._lease_path = self._checkpoint_path.parent / "run.lease.json" if self._checkpoint_path is not None else None
@@ -132,6 +135,10 @@ class ChatSession:
         with self._turn_lock:
             self._on_tool_result = observer
 
+    def set_on_text_delta(self, callback: Callable[[str], None] | None) -> None:
+        with self._turn_lock:
+            self._on_text_delta = callback
+
     def set_approval_policy(self, policy: Callable[[], str] | None) -> None:
         with self._turn_lock:
             self._approval_policy = policy
@@ -146,10 +153,20 @@ class ChatSession:
         resume_pause: TurnPause | None = None,
         cancel_token: CancellationToken | None = None,
     ) -> TurnDriver:
+        def _call_model(
+            msgs: list[Message],
+            tools: tuple,
+            timeout: float,
+            *,
+            on_text_delta: Callable[[str], None] | None = None,
+        ):
+            cb = on_text_delta if on_text_delta is not None else self._on_text_delta
+            return invoke_complete(self._complete, msgs, tools, timeout, cb)
+
         return run_turn(
             [{**m, "_source_turn_id": r.turn_id} for r in self._history for m in r.messages],
             record,
-            lambda msgs, tools, timeout: self._complete(msgs, tools, timeout),
+            _call_model,
             self._registry,
             self._limits,
             lambda call, args: self._on_tool_start(call, args) if self._on_tool_start else None,
@@ -161,6 +178,7 @@ class ChatSession:
             cancel_token=cancel_token,
             artifact_dir=self._artifact_dir,
             on_step_checkpoint=self._handle_step_checkpoint,
+            on_text_delta=self._on_text_delta,
         )
 
     def _handle_step_checkpoint(self, record: TurnRecord) -> None:

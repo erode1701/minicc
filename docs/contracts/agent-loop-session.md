@@ -14,7 +14,7 @@
    - `plan`：只读探索与方案规划模式，工具边界仅暴露只读工具及 `update_plan`、`ask_user`、`delegate_subagent`（仅限只读角色）；模型调用 `update_plan(submit_for_approval=True)` 时发起 `ApprovalRequest(kind="plan")` 确认，获批后写入 `TaskState.plan_approved=True` 并支持转入执行模式。
    - `goal`：围绕 `TaskState`（`goal`、`plan_steps`、`verification_command`）自动串联多轮 `run_turn`（默认单次最多连续推进 `max_goal_rounds=8` 轮），直至全部步骤 `completed` 且验证完成、触发 HITL 暂停或达到轮次预算上限。
 3. **结构化 HITL 交接、任务状态与动态 Re-plan（`AskUserTool`、`UpdatePlanTool`、`TaskStateStore`）**：支持模型发起带候选选项的澄清提问（`ClarificationRequest`）、维护带版本号（CAS）的有序计划步骤（`pending` / `in_progress` / `completed` / `failed` / `blocked`，含可选 `note` 与 `replan_count` / `max_replans` / `replan_history`），在 `update_plan` 重规划时默认保护已完成步骤不被静默清空，以及在模型异常时进入可原地重试的 `RetryRequest`。
-4. **模型与本地向量适配（`litellm_model`）**：从 `models.json` 解析模型别名配置，封装 OpenAI 函数调用兼容的 `Complete` 接口（含 Token 与 `cost_usd` 用量采集）与懒加载本机 CPU FastEmbed 向量器（`create_memory_embedder`）。
+4. **模型流式调用与本地向量适配（`litellm_model`）**：从 `models.json` 解析模型别名配置，封装 OpenAI 函数调用兼容的 `Complete` 接口（含 Token 与 `cost_usd` 用量采集）；支持传入 `on_text_delta` 回调启用 `stream=True` 增量流式输出并准确重组文本与 `tool_calls`；懒加载本机 CPU FastEmbed 向量器（`create_memory_embedder`）具备**首次加载失败即熔断缓存（进程内不再重复联网重试）**与 `local_files_only` 零阻塞离线模式。
 5. **统一原子 JSON 存储、单写者租约与校验和快照底座（`json_file`）**：提供全局统一状态根目录 `state_root()`（`~/.minicc`）、`0o700` 私有目录、`fcntl.flock` 排他文件锁、`fsync + os.replace` 原子写入、版本号乐观锁 `cas_write_json()`（冲突抛 `StateVersionConflictError`）、单写者租约 `FileLease`（含心跳续约与 TTL 过期抢占）、带 `sha256` 校验和的双槽滚动快照 `write_verified_snapshot()` / `read_verified_snapshot()` 以及通用启停集合持久化（`load_disabled` / `save_disabled`）。
 
 ### 2. 输入输出与状态流转契约
@@ -50,18 +50,18 @@
 
 | 源码路径 | 所属层 | 核心类 / 函数与真实职责 |
 | --- | --- | --- |
-| [`src/harness/agent_loop/run_turn.py`](../../src/harness/agent_loop/run_turn.py) | `harness` | `Message`、`RequestUsage`（含 `cost_usd`）、`ModelReply`、`ModelRequestError`、`ApprovalRequest`、`ClarificationRequest`、`RetryRequest`、`TurnLimits`（含 `max_total_tokens`/`max_cost_usd`）、`TurnRecord`（显式 `state`/`current_step`/`retry_count`/`tool_ledger`）、`_is_oscillation_loop()`、`run_turn()`：核心 ReAct 生成器状态机、Token/Cost 预算熔断、多步震荡循环检测（`OSCILLATION_LOOP`）、按工具维度连续 3 次非法参数熔断（`TOOL_CIRCUIT_OPEN`）、WAL `tool_ledger` 预写与崩溃幂等/审批重放、每步 `on_step_checkpoint` 回调、`cancel_token` 取消传播、`artifact_dir` 透传与 `resume_pause` 恢复。 |
-| [`src/runtime/session/chat_session.py`](../../src/runtime/session/chat_session.py) | `runtime` | `ChatSession`、`_format_replan_exhausted()`：管理 `normal`/`plan`/`goal` 模式切换、Goal 多轮自动推进与局部 Re-plan/`max_replans` 熔断兜底、HITL 应答与 `resume()` 崩溃续跑（`answer_approval` / `answer_clarification` / `retry` / `request_cancel` 无锁取消 / `cancel` / `new_chat`）、`FileLease` 单写者租约与心跳续约、`artifact_dir` 透传及 `session.json` / `checkpoint.json` 校验和双槽快照原子同步。 |
+| [`src/harness/agent_loop/run_turn.py`](../../src/harness/agent_loop/run_turn.py) | `harness` | `Message`、`RequestUsage`（含 `cost_usd`）、`ModelReply`、`ModelRequestError`、`invoke_complete()`、`ApprovalRequest`、`ClarificationRequest`、`RetryRequest`、`TurnLimits`（含 `max_total_tokens`/`max_cost_usd`）、`TurnRecord`（显式 `state`/`current_step`/`retry_count`/`tool_ledger`）、`_is_oscillation_loop()`、`run_turn()`：核心 ReAct 生成器状态机、流式 `on_text_delta` 透传（向下兼容 3 参 `complete`）、Token/Cost 预算熔断、多步震荡循环检测（`OSCILLATION_LOOP`）、按工具维度连续 3 次非法参数熔断（`TOOL_CIRCUIT_OPEN`）、WAL `tool_ledger` 预写与崩溃幂等/审批重放、每步 `on_step_checkpoint` 回调、`cancel_token` 取消传播、`artifact_dir` 透传与 `resume_pause` 恢复。 |
+| [`src/runtime/session/chat_session.py`](../../src/runtime/session/chat_session.py) | `runtime` | `ChatSession`、`_format_replan_exhausted()`：管理 `normal`/`plan`/`goal` 模式切换、流式 `on_text_delta` / `set_on_text_delta()` 回调透传、Goal 多轮自动推进与局部 Re-plan/`max_replans` 熔断兜底、HITL 应答与 `resume()` 崩溃续跑（`answer_approval` / `answer_clarification` / `retry` / `request_cancel` 无锁取消 / `cancel` / `new_chat`）、`FileLease` 单写者租约与心跳续约、`artifact_dir` 透传及 `session.json` / `checkpoint.json` 校验和双槽快照原子同步。 |
 | [`src/runtime/task/state.py`](../../src/runtime/task/state.py) | `runtime` | `PLAN_STEP_STATUSES`、`PlanStep`（支持 `pending`/`in_progress`/`completed`/`failed`/`blocked` 与 `note`）、`TaskState`（含 `version`/`replan_count`/`max_replans`/`replan_history`/`failed_or_blocked_steps`）、`TaskStateStore`：独立于聊天历史的 Goal、有序计划步骤、`save()` CAS 版本乐观锁、`update_plan()` 默认保护已完成步骤与重规划历史持久化。 |
 | [`src/runtime/hitl/contracts.py`](../../src/runtime/hitl/contracts.py) | `runtime` | `AskUserTool`（触发 `ClarificationPause` 暂停提问）与 `UpdatePlanTool`（支持 `failed`/`blocked`、`note`、`replan_reason`、`preserve_completed` 更新 `TaskState`，并在 `submit_for_approval=True` 时返回 `ApprovalSpec(kind="plan")`）。 |
-| [`src/adapters/models/litellm_model.py`](../../src/adapters/models/litellm_model.py) | `adapters` | `load_model_config()`、`model_labels()`、`_extract_cost_usd()`、`create_model()`、`create_memory_embedder()`：基于 LiteLLM 的对话补全、Token/Cache/`cost_usd` 用量采集、错误归一与本地 FastEmbed 懒加载工厂。 |
+| [`src/adapters/models/litellm_model.py`](../../src/adapters/models/litellm_model.py) | `adapters` | `load_model_config()`、`model_labels()`、`_extract_cost_usd()`、`create_model()`、`create_memory_embedder()`：基于 LiteLLM 的同步与原生流式（`stream=True` + `on_text_delta` 增量文本与分片 `tool_calls` 重组）对话补全、Token/Cache/`cost_usd` 用量采集、错误归一，以及本地 FastEmbed 懒加载与首次失败即熔断（支持 `local_files_only` 零阻塞离线模式）。 |
 | [`src/adapters/storage/json_file.py`](../../src/adapters/storage/json_file.py) | `adapters` | `StateVersionConflictError`、`LeaseBusyError`、`state_root()`、`ensure_private_dir()`、`file_lock()`、`atomic_write_json()`、`read_json()`、`update_json()`、`cas_write_json()`、`FileLease`、`write_verified_snapshot()`、`read_verified_snapshot()`、`load_disabled()`、`save_disabled()`：全仓共享的无跨层依赖原子 JSON、CAS 乐观锁、单写者租约与 `sha256` 双槽快照持久化底座。 |
 
 ### 2. 验证与评测命令
 
 ```bash
-# 轮次预算、工具循环、模式切换、WAL 崩溃恢复、CAS/租约与动态 Re-plan 单测
-.venv/bin/python -B -m unittest tests/test_loop_state_recovery.py tests/test_turn_budget.py tests/test_tool_turn.py tests/test_refactor_harness.py tests/test_state_root.py -v
+# 轮次预算、工具循环、流式与 FastEmbed 熔断、模式切换、WAL 崩溃恢复、CAS/租约与动态 Re-plan 单测
+.venv/bin/python -B -m unittest tests/test_loop_state_recovery.py tests/test_turn_budget.py tests/test_tool_turn.py tests/test_refactor_harness.py tests/test_state_root.py tests/test_usability_and_web.py -v
 
 # L2 多阶段状态机与跨进程 checkpoint 恢复基准（无需 API Key）
 .venv/bin/python -B -m evals.tools.run_tool_eval --layers l1,l2

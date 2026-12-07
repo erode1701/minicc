@@ -4,7 +4,7 @@
 
 ## 一、运行形态与五层单向架构
 
-MiniCC 采用本地五层单向架构（`app` -> `client` -> `runtime` -> `harness` -> `adapters`），共 **37 个核心 Python 源码模块**（总行数严格受控于 `<= 8,000` 行红线内）：
+MiniCC 采用本地五层单向架构（`app` -> `client` -> `runtime` -> `harness` -> `adapters`），共 **38 个核心 Python 源码模块**（总行数严格受控于 `<= 8,000` 行红线内）：
 
 ```mermaid
 flowchart TD
@@ -28,7 +28,7 @@ flowchart TD
 MiniCC/
 ├── AGENTS.md                        # 项目协作宪章（两道人工关卡 + 四岗分权闭环）
 ├── models.json                      # 模型别名、Context 预算、Profile 与 MCP Server 配置
-├── src/                             # 产品核心源码（5 层共 37 个 .py 文件，<= 8,000 行）
+├── src/                             # 产品核心源码（5 层共 38 个 .py 文件，<= 8,000 行）
 │   ├── app/
 │   │   └── chat.py                  # CLI 入口、参数解析与全栈组件依赖注入装配
 │   ├── client/
@@ -44,7 +44,7 @@ MiniCC/
 │   │   ├── memory/                  # MemoryStore、MemoryManager 与 remember/search 工具 (4 文件)
 │   │   ├── retrieval/lexical.py     # Memory 与 Skill 共享静默 jieba 分词、BM25 与向量融合
 │   │   ├── skills/                  # 安全 YAML 解析 SkillRegistry、在线目录与加载/安装工具 (4 文件)
-│   │   ├── tools/                   # BaseTool/ApprovalSpec、ToolRegistry、ToolExecutor 与 7 内置工具 (11 文件)
+│   │   ├── tools/                   # BaseTool/ApprovalSpec、ToolRegistry、ToolExecutor 与 9 内置工具 (12 文件)
 │   │   ├── permission/              # Workspace dir_fd 隔离、敏感路径拦截与原子交换 (2 文件)
 │   │   └── orchestration/subagents/ # 四角色上下文隔离 SubAgentRunner 与委派工具 (1 文件)
 │   └── adapters/
@@ -89,7 +89,7 @@ MiniCC/
 1. **1 号岗 `sdd-architect`**：只读调研现状与 [决策记录](decisions/README.md)，提交 `ExecPlan`；经人类 **Gate 1** 拍板后，将规格变更先行写入 `docs/contracts/<模块>.md` 上半区。
 2. **2 号岗 `tdd-test-author`**：仅修改 `tests/`，依据契约编写正常与逆风边界测试并跑出真实红灯证据。
 3. **3 号岗 `code-implementer`**：仅修改获批实现路径，严禁触碰 `tests/` 考卷，以最小实现令全量测试变绿。
-4. **4 号岗 `eval-doc-gatekeeper`**：审查差异、原地同步 `docs/contracts/<模块>.md` 下半区源码映射与本架构文档，并运行一键硬门禁 `scripts/verify_repo.py --check-diff`（校验零死链、37/37 源码契约映射、AST 分层与 `<= 8,000` 行预算、Diff 契约同步、`evals` 引用、全量单测与 6 大离线黄金评测 100% 通过），全绿后呈交 **Gate 2** 签收报告。
+4. **4 号岗 `eval-doc-gatekeeper`**：审查差异、原地同步 `docs/contracts/<模块>.md` 下半区源码映射与本架构文档，并运行一键硬门禁 `scripts/verify_repo.py --check-diff`（校验零死链、38/38 源码契约映射、AST 分层与 `<= 8,000` 行预算、Diff 契约同步、`evals` 引用、全量单测与 6 大离线黄金评测 100% 通过），全绿后呈交 **Gate 2** 签收报告。
 
 ## 模块文档
 

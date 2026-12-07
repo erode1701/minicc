@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
+import inspect
 import logging
 from pathlib import Path
 from time import monotonic
@@ -51,7 +52,27 @@ class ModelRequestError(RuntimeError):
     pass
 
 
-Complete = Callable[[list[Message], tuple[BaseTool, ...], float], ModelReply]
+Complete = Callable[..., ModelReply]
+
+
+def invoke_complete(
+    complete: Complete,
+    messages: list[Message],
+    offered: tuple[BaseTool, ...],
+    timeout: float,
+    on_text_delta: Callable[[str], None] | None = None,
+) -> ModelReply:
+    if on_text_delta is not None:
+        try:
+            params = inspect.signature(complete).parameters
+            accepts_delta = "on_text_delta" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_delta = False
+        if accepts_delta:
+            return complete(messages, offered, timeout, on_text_delta=on_text_delta)
+    return complete(messages, offered, timeout)
 
 
 @dataclass(frozen=True)
@@ -79,7 +100,7 @@ TurnPause = ApprovalRequest | ClarificationRequest | RetryRequest
 TurnDriver = Generator[TurnPause, Any, str]
 
 _TOOL_APPROVAL_POLICY = (
-    "启用工作区工具时，MiniCC 提供 read、write、edit、tool_search、bash、glob、grep；"
+    "启用工作区工具时，MiniCC 提供 read、write、edit、tool_search、bash、glob、grep，以及免审批的只读联网工具 web_search、web_fetch；"
     "还可通过 update_plan 管理任务计划、ask_user 向用户提问、delegate_subagent 委派子 Agent，"
     "以及通过 search_skills、install_skill 和 load_skill 管理本机 Skill。"
     "创建或覆盖文件调用 write，精确修改现有文件调用 edit；命令操作调用 bash。"
@@ -140,6 +161,7 @@ def run_turn(
     cancel_token: CancellationToken | None = None,
     artifact_dir: Path | None = None,
     on_step_checkpoint: Callable[[TurnRecord], None] | None = None,
+    on_text_delta: Callable[[str], None] | None = None,
 ) -> TurnDriver:
     deadline = monotonic() + limits.seconds
     turn.state = "running"
@@ -400,7 +422,7 @@ def run_turn(
         try:
             checkpoint()
             turn.model_requests += 1
-            reply = complete(messages, offered, min(60, max(0.001, deadline - monotonic())))
+            reply = invoke_complete(complete, messages, offered, min(60, max(0.001, deadline - monotonic())), on_text_delta)
             turn.current_step += 1
             if reply.usage is not None:
                 turn.usage.append(reply.usage)

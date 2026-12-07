@@ -18,6 +18,7 @@ from src.harness.memory.remember_tool import ForgetMemoryTool, RememberMemoryToo
 from src.harness.orchestration.subagents.runner import DelegateSubAgentTool, SubAgentRunner
 from src.harness.skills import InstallSkillTool, LoadSkillTool, SearchSkillsTool, SkillRegistry, SkillsCatalogClient
 from src.harness.tools.builtins import create_builtin_registry
+from src.harness.tools.builtins.web import WebFetchTool, WebSearchTool
 from src.harness.tools.registry import ToolRegistry
 from src.runtime.hitl.contracts import AskUserTool, UpdatePlanTool
 from src.runtime.session.chat_session import ChatSession
@@ -61,6 +62,9 @@ def main() -> int:
         catalog = SkillsCatalogClient()
         tools = ToolRegistry() if args.chat_only else create_builtin_registry(workspace)
         tools.bind_state_path(root / "tools.json")
+        if args.chat_only:
+            tools.register(WebSearchTool())
+            tools.register(WebFetchTool())
         for tool in (RememberMemoryTool(memory), SearchMemoryTool(memory), ForgetMemoryTool(memory), SearchSkillsTool(catalog), LoadSkillTool(skills), AskUserTool(), UpdatePlanTool(task_store)):
             tools.register(tool)
         if not args.chat_only:

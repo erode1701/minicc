@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from functools import lru_cache
+from collections.abc import Callable
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -14,6 +15,8 @@ warnings.filterwarnings("ignore", message=".*TypedDict class.*ReadOnly.*", categ
 
 from src.harness.agent_loop.run_turn import Complete, Message, ModelReply, ModelRequestError, RequestUsage
 from src.harness.tools.base import BaseTool, ToolCall, schema_size, tool_definitions
+
+logger = logging.getLogger(__name__)
 
 
 def _wire_message(message: Message) -> dict:
@@ -98,20 +101,110 @@ def create_model(config: dict, alias: str) -> Complete:
     except ModuleNotFoundError as error:
         raise RuntimeError("请先运行 python3 -m pip install -r requirements.txt。") from error
 
-    def complete(messages: list[Message], tools: tuple[BaseTool, ...], timeout: float) -> ModelReply:
+    def _build_usage(tools: tuple[BaseTool, ...], response: object, usage: object, cost_usd: float | None = None) -> RequestUsage:
+        cached = getattr(getattr(usage, "prompt_tokens_details", None), "cached_tokens", None) or getattr(usage, "prompt_cache_hit_tokens", None)
+        return RequestUsage(
+            model=alias,
+            input_tokens=getattr(usage, "prompt_tokens", None),
+            output_tokens=getattr(usage, "completion_tokens", None),
+            cached_input_tokens=cached,
+            tool_schema_bytes=schema_size(tools) if tools else 0,
+            cost_usd=_extract_cost_usd(response, usage) if cost_usd is None else cost_usd,
+        )
+
+    def complete(
+        messages: list[Message],
+        tools: tuple[BaseTool, ...],
+        timeout: float,
+        *,
+        on_text_delta: Callable[[str], None] | None = None,
+    ) -> ModelReply:
         kwargs = {"tools": tool_definitions(tools)} if tools else {}
-        try:
-            response = completion(
-                model=route,
-                messages=[_wire_message(m) for m in messages],
-                api_key=api_key,
-                api_base=api_base,
-                extra_body=extra_body,
-                timeout=timeout,
-                stream=False,
-                num_retries=0,
-                **kwargs,
+        base_params = dict(
+            model=route,
+            messages=[_wire_message(m) for m in messages],
+            api_key=api_key,
+            api_base=api_base,
+            extra_body=extra_body,
+            timeout=timeout,
+            num_retries=0,
+            **kwargs,
+        )
+        if on_text_delta is not None:
+            content_parts: list[str] = []
+            tool_slots: dict[int, dict[str, object]] = {}
+            finish_reason: str | None = None
+            last_usage: object = None
+            cost_usd = 0.0
+            try:
+                try:
+                    stream = completion(stream=True, stream_options={"include_usage": True}, **base_params)
+                except TypeError:
+                    stream = completion(stream=True, **base_params)
+                for chunk in stream:
+                    chunk_usage = getattr(chunk, "usage", None)
+                    if chunk_usage is not None:
+                        last_usage = chunk_usage
+                    chunk_cost = _extract_cost_usd(chunk, chunk_usage)
+                    if chunk_cost > 0:
+                        cost_usd = chunk_cost
+                    choices = getattr(chunk, "choices", None) or ()
+                    if not choices:
+                        continue
+                    choice = choices[0]
+                    if fr := getattr(choice, "finish_reason", None):
+                        finish_reason = fr
+                    delta = getattr(choice, "delta", None)
+                    if delta is None:
+                        continue
+                    text = getattr(delta, "content", None)
+                    if isinstance(text, str) and text:
+                        content_parts.append(text)
+                        on_text_delta(text)
+                    for tc in getattr(delta, "tool_calls", None) or ():
+                        idx = getattr(tc, "index", None)
+                        slot = tool_slots.setdefault(
+                            idx if isinstance(idx, int) else len(tool_slots),
+                            {"id": "", "type": "function", "name": "", "arguments": []},
+                        )
+                        if isinstance(tc_id := getattr(tc, "id", None), str) and tc_id:
+                            slot["id"] = tc_id
+                        if isinstance(tc_type := getattr(tc, "type", None), str) and tc_type:
+                            slot["type"] = tc_type
+                        fn = getattr(tc, "function", None)
+                        if fn is not None:
+                            if isinstance(fn_name := getattr(fn, "name", None), str) and fn_name:
+                                slot["name"] = f"{slot['name']}{fn_name}"
+                            if isinstance(fn_args := getattr(fn, "arguments", None), str) and fn_args:
+                                slot["arguments"].append(fn_args)  # type: ignore[union-attr]
+            except Timeout as error:
+                raise ModelRequestError("模型请求超时。") from error
+            except OpenAIError as error:
+                status = getattr(error, "status_code", None)
+                raise ModelRequestError(f"模型 {alias} 请求失败（{f'HTTP {status}' if status else type(error).__name__}）。") from error
+
+            if finish_reason == "length":
+                raise RuntimeError("模型回复达到长度限制，请缩小问题范围后重试。")
+            if finish_reason is not None and finish_reason not in {"stop", "tool_calls"}:
+                raise RuntimeError("模型没有返回完整的对话回复。")
+            calls: list[ToolCall] = []
+            for idx in sorted(tool_slots):
+                slot = tool_slots[idx]
+                if slot["type"] != "function" or not slot["id"] or not slot["name"]:
+                    raise RuntimeError("模型返回了无法识别的工具调用或参数。")
+                calls.append(ToolCall(str(slot["id"]), str(slot["name"]), "".join(slot["arguments"])))  # type: ignore[arg-type]
+            if finish_reason == "tool_calls" and not calls:
+                raise RuntimeError("模型报告了工具调用，但响应中缺少调用内容。")
+            if finish_reason is None and not content_parts and not calls:
+                raise RuntimeError(f"模型 {alias} 没有返回回复。")
+            return ModelReply(
+                "".join(content_parts) if content_parts else None,
+                tuple(calls),
+                _build_usage(tools, None, last_usage, cost_usd=cost_usd),
             )
+
+        try:
+            response = completion(stream=False, **base_params)
         except Timeout as error:
             raise ModelRequestError("模型请求超时。") from error
         except OpenAIError as error:
@@ -135,19 +228,7 @@ def create_model(config: dict, alias: str) -> Complete:
             raise RuntimeError("模型报告了工具调用，但响应中缺少调用内容。")
 
         usage = getattr(response, "usage", None)
-        cached = getattr(getattr(usage, "prompt_tokens_details", None), "cached_tokens", None) or getattr(usage, "prompt_cache_hit_tokens", None)
-        return ModelReply(
-            choice.message.content,
-            tuple(calls),
-            RequestUsage(
-                model=alias,
-                input_tokens=getattr(usage, "prompt_tokens", None),
-                output_tokens=getattr(usage, "completion_tokens", None),
-                cached_input_tokens=cached,
-                tool_schema_bytes=schema_size(tools) if tools else 0,
-                cost_usd=_extract_cost_usd(response, usage),
-            ),
-        )
+        return ModelReply(choice.message.content, tuple(calls), _build_usage(tools, response, usage))
 
     return complete
 
@@ -163,21 +244,54 @@ def create_memory_embedder(config: dict):
     cache_dir = settings.get("cache_dir")
     if cache_dir is not None:
         cache_dir = _non_empty_str(cache_dir, "memory_embeddings.cache_dir 必须是非空路径。")
+    local_files_only = settings.get("local_files_only", False)
+    if not isinstance(local_files_only, bool):
+        raise ValueError("memory_embeddings.local_files_only 必须是布尔值。")
 
     class LocalMemoryEmbedder:
-        @lru_cache(maxsize=1)
+        def __init__(self) -> None:
+            self._loaded: object | None = None
+            self._failed = False
+
         def _model(self):
+            if self._failed:
+                return None
+            if self._loaded is not None:
+                return self._loaded
+            try:
+                from loguru import logger as loguru_logger
+
+                loguru_logger.disable("fastembed")
+            except (ImportError, AttributeError):
+                pass
             try:
                 from fastembed import TextEmbedding
-            except ModuleNotFoundError as error:
-                raise RuntimeError("本地 Memory 向量检索需要安装 FastEmbed。") from error
-            return TextEmbedding(model_name=model_name, cache_dir=cache_dir)
+
+                init_kwargs: dict[str, object] = {"model_name": model_name, "cache_dir": cache_dir}
+                if local_files_only:
+                    init_kwargs["local_files_only"] = True
+                self._loaded = TextEmbedding(**init_kwargs)
+            except Exception as error:
+                self._failed = True
+                logger.debug("FastEmbed unavailable (%s); falling back to BM25-only retrieval.", error)
+                return None
+            return self._loaded
 
         def __call__(self, text: str) -> tuple[str, list[float]] | None:
             return self.embed_many([text])[0]
 
         def embed_many(self, texts: list[str]) -> list[tuple[str, list[float]] | None]:
-            return [(self.model_name, [float(v) for v in vec.tolist()]) for vec in self._model().embed(texts)]
+            if not texts:
+                return []
+            model = self._model()
+            if model is None:
+                return [None] * len(texts)
+            try:
+                return [(self.model_name, [float(v) for v in vec.tolist()]) for vec in model.embed(texts)]
+            except Exception as error:
+                self._failed = True
+                logger.debug("FastEmbed inference failed (%s); falling back to BM25-only retrieval.", error)
+                return [None] * len(texts)
 
     LocalMemoryEmbedder.model_name = f"fastembed:{model_name}"
     return LocalMemoryEmbedder()
