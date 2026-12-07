@@ -33,16 +33,16 @@ class StateAndArchitectureTests(TestCase):
             target.write_text("{corrupt", encoding="utf-8")
             self.assertEqual(read_json(target, {"fallback": 1}), {"fallback": 1})
 
-    def test_architecture_layer_boundaries_and_30_percent_loc_budget(self):
+    def test_architecture_layer_boundaries_and_loc_budget(self):
         repo = Path(__file__).resolve().parents[1]
         src_root = repo / "src"
         py_files = sorted(src_root.rglob("*.py"))
         total_lines = sum(len(path.read_text(encoding="utf-8").splitlines()) for path in py_files)
-        # Baseline was 8,601 lines; >= 30% reduction requires <= 6,020 lines
+        # Gate 1 approved raising src/ line budget from 6,020 to 8,000 after QA resilience hardening
         self.assertLessEqual(
             total_lines,
-            6020,
-            f"src/ has {total_lines} lines, exceeding the <= 6,020 line budget (>=30% reduction from 8,601)",
+            8000,
+            f"src/ has {total_lines} lines, exceeding the <= 8,000 line budget",
         )
         for removed in (
             "harness/memory/tokenization.py",

@@ -5,11 +5,22 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import tempfile
+import time
 from typing import Any
+from uuid import uuid4
+
+
+class StateVersionConflictError(RuntimeError):
+    """Raised when an optimistic-locking CAS write detects a stale version."""
+
+
+class LeaseBusyError(RuntimeError):
+    """Raised when another active worker currently holds the single-writer lease."""
 
 
 def state_root() -> Path:
@@ -85,3 +96,127 @@ def load_disabled(path: Path | None, key: str = "disabled") -> set[str]:
 
 def save_disabled(path: Path | None, disabled: set[str], key: str = "disabled") -> None:
     update_json(path, {}, lambda data: data.update({key: sorted(disabled)}))
+
+
+def cas_write_json(path: Path, payload: dict[str, Any], *, expected_version: int | None = None) -> dict[str, Any]:
+    """Atomically write JSON with optimistic-locking version increment."""
+    with file_lock(path):
+        current = read_json(path, {})
+        current_version = int(current.get("version", 0)) if isinstance(current, dict) else 0
+        if expected_version is not None and current_version != expected_version:
+            raise StateVersionConflictError(
+                f"状态版本冲突（{path.name}）：期望版本 {expected_version}，当前版本 {current_version}。"
+            )
+        next_payload = dict(payload)
+        next_payload["version"] = current_version + 1
+        atomic_write_json(path, next_payload)
+        return next_payload
+
+
+class FileLease:
+    """Single-writer file lease with heartbeat renewal and TTL-based takeover."""
+
+    def __init__(self, path: Path, owner_id: str | None = None, ttl_seconds: float = 30.0) -> None:
+        self.path = path
+        self.owner_id = owner_id or uuid4().hex
+        self.ttl_seconds = max(0.01, float(ttl_seconds))
+
+    def is_expired(self, now: float | None = None) -> bool:
+        current = read_json(self.path, {})
+        if not current or not isinstance(current, dict):
+            return True
+        expires_at = current.get("expires_at")
+        if not isinstance(expires_at, (int, float)):
+            return True
+        return float(expires_at) <= (time.time() if now is None else now)
+
+    def acquire(self) -> dict[str, Any]:
+        with file_lock(self.path):
+            now = time.time()
+            current = read_json(self.path, {})
+            holder = current.get("owner_id") if isinstance(current, dict) else None
+            expires_at = current.get("expires_at") if isinstance(current, dict) else None
+            if holder and holder != self.owner_id and isinstance(expires_at, (int, float)) and float(expires_at) > now:
+                raise LeaseBusyError(f"租约正由 {holder} 持有，尚未过期。")
+            record = {
+                "owner_id": self.owner_id,
+                "acquired_at": now,
+                "updated_at": now,
+                "expires_at": now + self.ttl_seconds,
+            }
+            atomic_write_json(self.path, record)
+            return record
+
+    def renew(self) -> dict[str, Any]:
+        with file_lock(self.path):
+            now = time.time()
+            current = read_json(self.path, {})
+            holder = current.get("owner_id") if isinstance(current, dict) else None
+            expires_at = current.get("expires_at") if isinstance(current, dict) else None
+            if holder and holder != self.owner_id and isinstance(expires_at, (int, float)) and float(expires_at) > now:
+                raise LeaseBusyError(f"无法续约：租约正由 {holder} 持有。")
+            acquired_at = float(current.get("acquired_at", now)) if holder == self.owner_id else now
+            record = {
+                "owner_id": self.owner_id,
+                "acquired_at": acquired_at,
+                "updated_at": now,
+                "expires_at": now + self.ttl_seconds,
+            }
+            atomic_write_json(self.path, record)
+            return record
+
+    def release(self) -> bool:
+        with file_lock(self.path):
+            current = read_json(self.path, {})
+            if not current or current.get("owner_id") == self.owner_id:
+                self.path.unlink(missing_ok=True)
+                return True
+            return False
+
+
+def _snapshot_checksum(payload: Any) -> str:
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _load_verified_file(path: Path) -> tuple[bool, Any]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, OSError, json.JSONDecodeError):
+        return False, None
+    if not isinstance(raw, dict) or "sha256" not in raw or "payload" not in raw:
+        return False, None
+    if not isinstance(raw["sha256"], str):
+        return False, None
+    try:
+        expected = _snapshot_checksum(raw["payload"])
+    except (TypeError, ValueError):
+        return False, None
+    return (expected == raw["sha256"], raw["payload"] if expected == raw["sha256"] else None)
+
+
+def write_verified_snapshot(path: Path, payload: Any) -> dict[str, Any]:
+    """Write a sha256-verified JSON snapshot with dual-slot .bak rotation."""
+    envelope = {"sha256": _snapshot_checksum(payload), "payload": payload}
+    bak_path = path.with_suffix(path.suffix + ".bak")
+    with file_lock(path):
+        if path.exists():
+            ok, prev_payload = _load_verified_file(path)
+            if ok:
+                atomic_write_json(bak_path, {"sha256": _snapshot_checksum(prev_payload), "payload": prev_payload})
+        atomic_write_json(path, envelope)
+    return envelope
+
+
+def read_verified_snapshot(path: Path | None, default: Any = None) -> Any:
+    """Read and verify a snapshot; automatically fall back to .bak if primary is tampered or corrupt."""
+    if path is None:
+        return default
+    ok, payload = _load_verified_file(path)
+    if ok:
+        return payload
+    bak_path = path.with_suffix(path.suffix + ".bak")
+    ok_bak, bak_payload = _load_verified_file(bak_path)
+    if ok_bak:
+        return bak_payload
+    return default

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 import logging
+import math
 from pathlib import Path
 import re
 import shutil
@@ -39,6 +41,8 @@ class Skill:
     user_invocable: bool = True
     score: float = 0.0
     reasons: tuple[str, ...] = ()
+    category: str = ""
+    allowed_agents: tuple[str, ...] = ()
 
     @property
     def body(self) -> str | None:
@@ -80,13 +84,23 @@ class SkillRegistry(SkillProvider):
         self.feature_enabled = bool(feature_enabled)
         self._skills: tuple[Skill, ...] | None = None
         self._vectors: dict[str, tuple[str, tuple[int, int], list[float]]] = {}
+        self._lexical_index: tuple | None = None
+        self._query_cache: OrderedDict[tuple, tuple[Skill, ...]] = OrderedDict()
+        self._query_cache_maxsize = 64
+        self._cache_hits = 0
 
     @property
     def enabled(self) -> bool:
         return self.feature_enabled and bool(read_json(self.state_path, {}).get("enabled", True))
 
+    @property
+    def cache_hits(self) -> int:
+        return self._cache_hits
+
     def reload(self) -> None:
         self._skills = None
+        self._lexical_index = None
+        self._query_cache.clear()
 
     def all_skills(self) -> list[Skill]:
         disabled = load_disabled(self.state_path)
@@ -95,28 +109,79 @@ class SkillRegistry(SkillProvider):
     def list(self) -> list[Skill]:
         return [s for s in self.all_skills() if s.enabled]
 
-    def select(self, query: str, *, agent_id: str, limit: int = 5) -> tuple[Skill, ...]:
-        del agent_id
-        return tuple(self.match(query, top_k=limit)) if self.enabled else ()
+    def select(
+        self,
+        query: str,
+        *,
+        agent_id: str | None = None,
+        category: str | None = None,
+        tags: tuple[str, ...] | list[str] | set[str] | None = None,
+        limit: int = 5,
+    ) -> tuple[Skill, ...]:
+        return tuple(self.match(query, top_k=limit, agent_id=agent_id, category=category, tags=tags)) if self.enabled else ()
 
-    def match(self, query: str, *, top_k: int = 5) -> list[Skill]:
+    def _ensure_lexical_index(self) -> tuple:
+        if self._lexical_index is None:
+            active = [s for s in self.list() if s.model_invocable]
+            texts = [f"{s.name} {' '.join(s.tags)} {s.description}" for s in active]
+            docs = [Counter(tokenize(t, drop_stopwords=True)) for t in texts]
+            df, avg_len = corpus_stats(docs)
+            self._lexical_index = (
+                active,
+                {s.id: d for s, d in zip(active, docs, strict=True)},
+                {s.id: set(tokenize(s.name, drop_stopwords=True)) for s in active},
+                {s.id: set(tokenize(" ".join(s.tags), drop_stopwords=True)) for s in active},
+                {s.id: t for s, t in zip(active, texts, strict=True)},
+                df,
+                avg_len,
+                len(docs),
+            )
+        return self._lexical_index
+
+    def match(
+        self,
+        query: str,
+        *,
+        top_k: int = 5,
+        agent_id: str | None = None,
+        category: str | None = None,
+        tags: tuple[str, ...] | list[str] | set[str] | None = None,
+    ) -> list[Skill]:
         query = query.strip()
-        active = [s for s in self.list() if s.model_invocable]
-        if not self.enabled or top_k <= 0 or not query or not active:
+        if not self.enabled or top_k <= 0 or not query:
             return []
+        norm_cat = category.strip().casefold() if isinstance(category, str) and category.strip() else None
+        norm_tags = tuple(sorted({t.strip().casefold() for t in tags if isinstance(t, str) and t.strip()})) if tags else ()
+        cache_key = (query, top_k, agent_id or None, norm_cat, norm_tags)
+        if cache_key in self._query_cache:
+            self._query_cache.move_to_end(cache_key)
+            self._cache_hits += 1
+            return list(self._query_cache[cache_key])
+
+        active, docs_map, name_tok_map, tag_tok_map, text_map, df, avg_len, doc_count = self._ensure_lexical_index()
+        candidates = [
+            s for s in active
+            if (not agent_id or not s.allowed_agents or agent_id in s.allowed_agents)
+            and (norm_cat is None or s.category.casefold() == norm_cat)
+            and (not norm_tags or set(norm_tags).issubset({t.casefold() for t in s.tags}))
+        ]
+        if not candidates:
+            self._store_cache(cache_key, ())
+            return []
+
         query_terms = set(tokenize(query, drop_stopwords=True))
-        texts = [f"{s.name} {' '.join(s.tags)} {s.description}" for s in active]
-        documents = [Counter(tokenize(t, drop_stopwords=True)) for t in texts]
-        df, avg_len = corpus_stats(documents)
         query_vec = self._embed_query(query)
         if query_vec is not None:
-            self._ensure_vectors(active, query_vec[0], texts)
+            self._ensure_vectors(candidates, query_vec[0], [text_map[s.id] for s in candidates])
+        usage_map = read_json(self.state_path, {}).get("usage", {})
+        if not isinstance(usage_map, dict):
+            usage_map = {}
 
         hits: list[Skill] = []
-        for skill, doc in zip(active, documents, strict=True):
-            name_hits = len(query_terms & set(tokenize(skill.name, drop_stopwords=True)))
-            tag_hits = len(query_terms & set(tokenize(" ".join(skill.tags), drop_stopwords=True)))
-            raw_lex = bm25_score(query_terms, doc, df, len(documents), avg_len)
+        for skill in candidates:
+            name_hits = len(query_terms & name_tok_map[skill.id])
+            tag_hits = len(query_terms & tag_tok_map[skill.id])
+            raw_lex = bm25_score(query_terms, docs_map[skill.id], df, doc_count, avg_len)
             lexical = min(1.0, (raw_lex / (raw_lex + 1.8) if raw_lex else 0.0) + 0.12 * name_hits + 0.08 * tag_hits)
             explicit = any(
                 re.search(rf"(?<![\w-]){re.escape(form)}(?![\w-])", query, re.IGNORECASE)
@@ -126,16 +191,29 @@ class SkillRegistry(SkillProvider):
             blended, used_sem = blend_hybrid_score(lexical, query_vec[1] if query_vec else None, item_vec)
             score = 2.0 if explicit else blended
             if score >= 0.12:
+                usage_entry = usage_map.get(skill.name)
+                count = usage_entry.get("count", 0) if isinstance(usage_entry, dict) and isinstance(usage_entry.get("count"), int) else 0
+                if count > 0 and not explicit:
+                    score += min(0.08, 0.02 * math.log1p(count))
                 reasons = [
                     r for c, r in (
                         (explicit, "explicit skill name"), (bool(name_hits), "name match"),
                         (bool(tag_hits), "capability tag"), (bool(raw_lex), "BM25 description match"),
                         (used_sem and not explicit, "semantic similarity"),
+                        (count > 0 and not explicit, "usage boost"),
                     ) if c
                 ]
                 hits.append(replace(skill, score=score, reasons=tuple(reasons)))
         hits.sort(key=lambda s: (-s.score, s.name))
-        return hits[:top_k]
+        result = hits[:top_k]
+        self._store_cache(cache_key, tuple(result))
+        return result
+
+    def _store_cache(self, key: tuple, value: tuple[Skill, ...]) -> None:
+        self._query_cache[key] = value
+        self._query_cache.move_to_end(key)
+        while len(self._query_cache) > self._query_cache_maxsize:
+            self._query_cache.popitem(last=False)
 
     def _embed_query(self, query: str) -> tuple[str, list[float]] | None:
         if self.embedder is None:
@@ -184,16 +262,35 @@ class SkillRegistry(SkillProvider):
             return None
         if resource_path:
             content = self._read_resource(skill, resource_path)
-            return replace(skill, content=content) if content is not None else None
+            if content is None:
+                return None
+            self._record_usage(skill.name)
+            return replace(skill, content=content)
         try:
             parsed = _parse_skill(skill.path.read_text(encoding="utf-8-sig"), skill.path)
             if parsed[0] != skill.name:
                 self.reload()
                 return None
+            self._record_usage(skill.name)
             return replace(skill, content=parsed[2])
         except (OSError, UnicodeError, ValueError) as error:
             logger.warning("Unable to load Skill %s from %s: %s", name, skill.path, error)
             return None
+
+    def _record_usage(self, name: str) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+
+        def apply(data: dict) -> None:
+            usage = data.get("usage")
+            if not isinstance(usage, dict):
+                usage = {}
+                data["usage"] = usage
+            entry = usage.get(name)
+            count = entry.get("count", 0) if isinstance(entry, dict) and isinstance(entry.get("count"), int) else 0
+            usage[name] = {"count": count + 1, "last_used": now}
+
+        update_json(self.state_path, {}, apply)
+        self._query_cache.clear()
 
     def enable(self, name: str) -> bool:
         return self._set_skill_enabled(name, True)
@@ -313,7 +410,9 @@ class SkillRegistry(SkillProvider):
 
 def _load_metadata(path: Path) -> Skill | None:
     try:
-        name, desc, _body, tags, model_inv, user_inv = _parse_skill(path.read_text(encoding="utf-8-sig"), path)
+        name, desc, _body, tags, model_inv, user_inv, category, allowed_agents = _parse_skill(
+            path.read_text(encoding="utf-8-sig"), path
+        )
     except (OSError, UnicodeError, ValueError) as error:
         logger.warning("Skipping invalid Skill manifest %s: %s", path, error)
         return None
@@ -325,7 +424,10 @@ def _load_metadata(path: Path) -> Skill | None:
             source = raw_src[:256]
     except OSError:
         pass
-    return Skill(name, name, None, source, desc, tags, path.resolve(), True, model_inv, user_inv)
+    return Skill(
+        name, name, None, source, desc, tags, path.resolve(), True, model_inv, user_inv,
+        category=category, allowed_agents=allowed_agents,
+    )
 
 
 class _NoAliasSafeLoader(yaml.SafeLoader):
@@ -356,7 +458,17 @@ def _as_bool(val: object, default: bool) -> bool:
     raise ValueError(f"invalid boolean frontmatter value: {val}")
 
 
-def _parse_skill(raw: str, path: Path) -> tuple[str, str, str, tuple[str, ...], bool, bool]:
+def _parse_str_list(raw: object, field_name: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, list):
+        return tuple(dict.fromkeys(_scalar_str(item)[:64] for item in raw[:32] if _scalar_str(item)))
+    if isinstance(raw, str):
+        return tuple(dict.fromkeys(t.strip(" '\"")[:64] for t in raw.strip("[]").split(",")[:32] if t.strip(" '\"")))
+    raise ValueError(f"frontmatter {field_name} must be a list or comma-separated string")
+
+
+def _parse_skill(raw: str, path: Path) -> tuple[str, str, str, tuple[str, ...], bool, bool, str, tuple[str, ...]]:
     lines = raw.splitlines()
     meta: dict = {}
     body_start = 0
@@ -385,13 +497,20 @@ def _parse_skill(raw: str, path: Path) -> tuple[str, str, str, tuple[str, ...], 
         raise ValueError("frontmatter needs a description or a non-empty instruction body")
 
     raw_tags = meta.get("tags") or (meta.get("metadata").get("tags") if isinstance(meta.get("metadata"), dict) else None)
-    if isinstance(raw_tags, list):
-        tags = tuple(dict.fromkeys(_scalar_str(t)[:64] for t in raw_tags[:32] if _scalar_str(t)))
-    elif isinstance(raw_tags, str):
-        tags = tuple(dict.fromkeys(t.strip(" '\"")[:64] for t in raw_tags.strip("[]").split(",")[:32] if t.strip(" '\"")))
-    elif raw_tags is None:
-        tags = ()
-    else:
-        raise ValueError("frontmatter tags must be a list or comma-separated string")
+    tags = _parse_str_list(raw_tags, "tags")
+    category = _scalar_str(meta.get("category"))[:64]
+    raw_agents = meta.get("allowed-agents")
+    if raw_agents is None:
+        raw_agents = meta.get("allowed_agents")
+    allowed_agents = _parse_str_list(raw_agents, "allowed-agents")
 
-    return (name, desc[:1024], body, tags, not _as_bool(meta.get("disable-model-invocation"), False), _as_bool(meta.get("user-invocable"), True))
+    return (
+        name,
+        desc[:1024],
+        body,
+        tags,
+        not _as_bool(meta.get("disable-model-invocation"), False),
+        _as_bool(meta.get("user-invocable"), True),
+        category,
+        allowed_agents,
+    )

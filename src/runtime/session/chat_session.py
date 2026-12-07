@@ -3,18 +3,27 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 import logging
 from pathlib import Path
 from threading import Lock
 from uuid import uuid4
 
-from src.adapters.storage.json_file import atomic_write_json, ensure_private_dir, file_lock, read_json
+from src.adapters.storage.json_file import (
+    FileLease,
+    atomic_write_json,
+    ensure_private_dir,
+    file_lock,
+    read_json,
+    read_verified_snapshot,
+    write_verified_snapshot,
+)
 from src.harness.agent_loop.run_turn import (
     ApprovalRequest,
     ClarificationRequest,
     Complete,
     Message,
+    RequestUsage,
     RetryRequest,
     TurnDriver,
     TurnLimits,
@@ -23,7 +32,7 @@ from src.harness.agent_loop.run_turn import (
     run_turn,
 )
 from src.harness.context.assembler import ContextAssembler
-from src.harness.tools.base import ToolCall, ToolResult
+from src.harness.tools.base import CancellationToken, ToolCall, ToolResult
 from src.harness.tools.registry import ToolRegistry
 
 SESSION_MODES = {"normal", "plan", "goal"}
@@ -35,6 +44,10 @@ class _ActiveTurn:
     driver: TurnDriver
     waiting: TurnPause | None = None
     goal_remaining_rounds: int = 0
+    cancel_token: CancellationToken = field(default_factory=CancellationToken)
+    pending_resume: bool = False
+    goal_stall_count: int = 0
+    prev_completed_count: int | None = None
 
 
 class ChatSession:
@@ -50,6 +63,7 @@ class ChatSession:
         checkpoint_path: Path | None = None,
         mode: str = "normal",
         max_goal_rounds: int = 8,
+        artifact_dir: Path | None = None,
     ) -> None:
         if mode not in SESSION_MODES:
             raise ValueError(f"运行模式必须是 {', '.join(sorted(SESSION_MODES))}。")
@@ -57,11 +71,19 @@ class ChatSession:
         self._on_tool_start, self._on_tool_result, self._context = on_tool_start, on_tool_result, context
         self._history_path = history_path
         self._checkpoint_path = checkpoint_path or (history_path.parent / "checkpoint.json" if history_path else None)
+        self._lease_path = self._checkpoint_path.parent / "run.lease.json" if self._checkpoint_path is not None else None
+        self._artifact_dir = Path(artifact_dir) if artifact_dir is not None else None
         self._approval_policy: Callable[[], str] | None = None
         self._max_goal_rounds = max(1, max_goal_rounds)
         self._session_id, self._history, loaded_mode = self._load_history(history_path)
+        self._lease = (
+            FileLease(self._lease_path, owner_id=f"{self._session_id}-{uuid4().hex[:8]}")
+            if self._lease_path is not None
+            else None
+        )
         self._mode = loaded_mode if (loaded_mode in SESSION_MODES and mode == "normal") else mode
         self._active: _ActiveTurn | None = None
+        self._cancel_token: CancellationToken | None = None
         self._turn_lock = Lock()
         self._restore_checkpoint()
 
@@ -79,7 +101,7 @@ class ChatSession:
 
     @property
     def has_pending_checkpoint(self) -> bool:
-        return self._active is not None and self._active.waiting is not None
+        return self._active is not None and (self._active.waiting is not None or self._active.pending_resume)
 
     @property
     def pending_pause(self) -> TurnPause | None:
@@ -117,7 +139,13 @@ class ChatSession:
     def get_approval_policy(self) -> Callable[[], str] | None:
         return self._approval_policy
 
-    def _make_driver(self, record: TurnRecord, *, resume_pause: TurnPause | None = None) -> TurnDriver:
+    def _make_driver(
+        self,
+        record: TurnRecord,
+        *,
+        resume_pause: TurnPause | None = None,
+        cancel_token: CancellationToken | None = None,
+    ) -> TurnDriver:
         return run_turn(
             [{**m, "_source_turn_id": r.turn_id} for r in self._history for m in r.messages],
             record,
@@ -130,7 +158,35 @@ class ChatSession:
             lambda: self._approval_policy() if self._approval_policy is not None else "ask",
             mode=self._mode,
             resume_pause=resume_pause,
+            cancel_token=cancel_token,
+            artifact_dir=self._artifact_dir,
+            on_step_checkpoint=self._handle_step_checkpoint,
         )
+
+    def _handle_step_checkpoint(self, record: TurnRecord) -> None:
+        if self._active is None or self._active.record is not record:
+            return
+        if self._lease is not None:
+            try:
+                self._lease.renew()
+            except OSError:
+                logging.getLogger(__name__).exception("Unable to renew worker lease")
+        self._save_checkpoint(self._active)
+
+    def _release_lease(self) -> None:
+        if self._lease is not None:
+            try:
+                self._lease.release()
+            except OSError:
+                logging.getLogger(__name__).exception("Unable to release worker lease")
+
+    def request_cancel(self) -> bool:
+        """Signal cooperative cancellation for the active turn without acquiring _turn_lock."""
+        token = self._cancel_token
+        if token is None:
+            return False
+        token.cancel()
+        return True
 
     def send(self, content: str) -> str | TurnPause:
         if not content.strip():
@@ -164,8 +220,12 @@ class ChatSession:
 
     def resume(self, decision: bool | str | None = None) -> str | TurnPause:
         with self._turn_lock:
-            if (turn := self._active) is None or turn.waiting is None:
+            turn = self._active
+            if turn is None or (turn.waiting is None and not turn.pending_resume):
                 raise RuntimeError("当前没有可恢复的挂起轮次。")
+            if turn.pending_resume:
+                turn.pending_resume = False
+                return self._advance(turn, None)
             if isinstance(turn.waiting, ApprovalRequest):
                 if not isinstance(decision, bool):
                     raise ValueError("恢复待审批操作需要提供布尔值（True 批准 / False 拒绝）。")
@@ -186,6 +246,7 @@ class ChatSession:
         return outcome
 
     def cancel(self) -> bool:
+        self.request_cancel()
         with self._turn_lock:
             if self._active is None:
                 return False
@@ -209,17 +270,37 @@ class ChatSession:
             self._save_history()
             return self._session_id
 
-    def _start_turn(self, content: str, *, goal_remaining_rounds: int = 0) -> str | TurnPause:
+    def _start_turn(
+        self,
+        content: str,
+        *,
+        goal_remaining_rounds: int = 0,
+        goal_stall_count: int = 0,
+        prev_completed_count: int | None = None,
+    ) -> str | TurnPause:
         record = TurnRecord(messages=[{"role": "user", "content": content}])
         if (mem_tool := (self._registry.get("memory_remember") if self._registry else None)) and hasattr(mem_tool, "set_source_ref"):
             mem_tool.set_source_ref(self._session_id, record.turn_id, content)
-        self._active = _ActiveTurn(record, self._make_driver(record), goal_remaining_rounds=goal_remaining_rounds)
+        token = CancellationToken()
+        self._cancel_token = token
+        self._active = _ActiveTurn(
+            record,
+            self._make_driver(record, cancel_token=token),
+            goal_remaining_rounds=goal_remaining_rounds,
+            cancel_token=token,
+            goal_stall_count=goal_stall_count,
+            prev_completed_count=prev_completed_count,
+        )
         return self._advance(self._active)
 
     def _advance(self, turn: _ActiveTurn, decision: object = None) -> str | TurnPause:
+        self._cancel_token = turn.cancel_token
+        if self._lease is not None:
+            self._lease.acquire()
         try:
             turn.waiting = turn.driver.send(decision)
             self._save_checkpoint(turn)
+            self._release_lease()
             return turn.waiting
         except StopIteration as done:
             reply = done.value
@@ -227,14 +308,46 @@ class ChatSession:
             self._history.append(turn.record)
             self._save_history()
             self._clear_checkpoint()
-            remaining, self._active = turn.goal_remaining_rounds, None
-            if self._mode == "goal" and remaining > 0 and self._context is not None:
+            remaining, self._active, self._cancel_token = turn.goal_remaining_rounds, None, None
+            if self._mode == "goal" and remaining > 0 and self._context is not None and not turn.cancel_token.is_cancelled:
                 state = self._context.task_state.load()
                 if state.has_incomplete_steps:
+                    completed_steps = [s for s in state.plan_steps if s.status == "completed"]
+                    completed_now = len(completed_steps)
+                    failed_blocked = state.failed_or_blocked_steps
+                    stalled = turn.prev_completed_count is not None and completed_now <= turn.prev_completed_count
+                    next_stall = (turn.goal_stall_count + 1) if stalled else 0
+                    needs_replan = bool(failed_blocked) or next_stall >= 2
+                    if needs_replan:
+                        if state.replan_count >= state.max_replans:
+                            return _format_replan_exhausted(reply, state)
+                        completed_summary = "、".join(s.title for s in completed_steps) or "无"
+                        reason_items = [
+                            f"{s.title}（{s.status}{f': {s.note}' if s.note else ''}）"
+                            for s in failed_blocked
+                        ] or ["连续两轮未取得步骤推进"]
+                        reason_text = "；".join(reason_items)
+                        prompt = (
+                            f"【Goal 模式触发局部 Re-plan】检测到受阻或失败：{reason_text}。"
+                            f"已完成步骤：{completed_summary}。"
+                            "请保留已完成步骤（preserve_completed=true），分析原因并调用 update_plan（填入 replan_reason）调整未完成步骤后继续推进。"
+                        )
+                        next_out = self._start_turn(
+                            prompt,
+                            goal_remaining_rounds=remaining - 1,
+                            goal_stall_count=0,
+                            prev_completed_count=completed_now,
+                        )
+                        return f"{reply}\n\n---\n[Goal 自动重规划]\n{next_out}" if isinstance(next_out, str) else next_out
                     next_step = next((s.title for s in state.plan_steps if s.status != "completed"), "完成最终验证")
                     verify = f" 并执行验证命令 `{state.verification_command}`" if state.verification_command else ""
                     prompt = f"【Goal 模式自动推进】当前仍有未完成的计划步骤（下一步：{next_step}）。请继续执行下一步，完成后调用 update_plan 将对应步骤标记为 completed{verify}。"
-                    next_out = self._start_turn(prompt, goal_remaining_rounds=remaining - 1)
+                    next_out = self._start_turn(
+                        prompt,
+                        goal_remaining_rounds=remaining - 1,
+                        goal_stall_count=next_stall,
+                        prev_completed_count=completed_now,
+                    )
                     return f"{reply}\n\n---\n[Goal 自动推进]\n{next_out}" if isinstance(next_out, str) else next_out
             return reply
         except (Exception, KeyboardInterrupt):
@@ -252,6 +365,7 @@ class ChatSession:
             self._save_history()
         self._clear_checkpoint()
         self._active = None
+        self._cancel_token = None
 
     def _assemble_context(self, messages: list[Message], tools: tuple) -> tuple[list[Message], dict]:
         assert self._context is not None
@@ -259,54 +373,106 @@ class ChatSession:
         return res.messages, {**res.trace.__dict__, "session_id": self._session_id, "_record": self._context.record}
 
     def _save_checkpoint(self, turn: _ActiveTurn) -> None:
-        if self._checkpoint_path is None or (p := turn.waiting) is None:
+        if self._checkpoint_path is None:
             return
         try:
+            p = turn.waiting
             if isinstance(p, ApprovalRequest):
-                pdata = {"type": "approval", "call": p.call.__dict__, "preview": p.preview, "kind": p.kind, "elevated": p.elevated}
+                pdata: dict | None = {"type": "approval", "call": p.call.__dict__, "preview": p.preview, "kind": p.kind, "elevated": p.elevated}
             elif isinstance(p, ClarificationRequest):
                 pdata = {"type": "clarification", "call": p.call.__dict__, "question": p.question, "options": list(p.options), "allow_custom": p.allow_custom}
-            else:
+            elif isinstance(p, RetryRequest):
                 pdata = {"type": "retry", "message": p.message}
+            else:
+                pdata = None
             payload = {
-                "session_id": self._session_id, "mode": self._mode, "turn_id": turn.record.turn_id,
-                "model_requests": turn.record.model_requests, "goal_remaining_rounds": turn.goal_remaining_rounds,
-                "messages": _serialize_messages(turn.record.messages), "pause": pdata,
+                "session_id": self._session_id,
+                "mode": self._mode,
+                "turn_id": turn.record.turn_id,
+                "state": turn.record.state,
+                "current_step": turn.record.current_step,
+                "retry_count": turn.record.retry_count,
+                "model_requests": turn.record.model_requests,
+                "goal_remaining_rounds": turn.goal_remaining_rounds,
+                "usage": [asdict(u) for u in turn.record.usage],
+                "tool_ledger": turn.record.tool_ledger,
+                "messages": _serialize_messages(turn.record.messages),
+                "pause": pdata,
             }
-            with file_lock(self._checkpoint_path):
-                atomic_write_json(self._checkpoint_path, payload)
+            write_verified_snapshot(self._checkpoint_path, payload)
         except OSError:
             logging.getLogger(__name__).exception("Unable to persist turn checkpoint")
 
     def _clear_checkpoint(self) -> None:
         if self._checkpoint_path is not None:
             try:
+                bak_path = self._checkpoint_path.with_suffix(self._checkpoint_path.suffix + ".bak")
                 with file_lock(self._checkpoint_path):
                     self._checkpoint_path.unlink(missing_ok=True)
+                    bak_path.unlink(missing_ok=True)
             except OSError:
                 logging.getLogger(__name__).exception("Unable to remove turn checkpoint")
+        self._release_lease()
 
     def _restore_checkpoint(self) -> None:
-        if self._checkpoint_path is None or not self._checkpoint_path.exists():
+        if self._checkpoint_path is None:
             return
-        raw = read_json(self._checkpoint_path, {})
-        if not raw:
-            return
-        try:
-            record = TurnRecord(_deserialize_messages(raw.get("messages", [])), str(raw.get("turn_id") or uuid4().hex), model_requests=int(raw.get("model_requests", 0)))
-            p, ptype = raw.get("pause", {}), raw.get("pause", {}).get("type")
-            if ptype == "approval":
-                waiting: TurnPause = ApprovalRequest(ToolCall(**p["call"]), str(p.get("preview", "")), str(p.get("kind", "tool")), bool(p.get("elevated", False)))
-            elif ptype == "clarification":
-                waiting = ClarificationRequest(ToolCall(**p["call"]), str(p.get("question", "")), tuple(str(x) for x in p.get("options", ())), bool(p.get("allow_custom", True)))
-            elif ptype == "retry":
-                waiting = RetryRequest(str(p.get("message", "模型请求中断，可重试。")))
+        raw = read_verified_snapshot(self._checkpoint_path)
+        if not isinstance(raw, dict):
+            legacy = read_json(self._checkpoint_path, {})
+            if isinstance(legacy, dict) and "sha256" not in legacy and "messages" in legacy:
+                raw = legacy
             else:
                 return
+        try:
+            usage = [RequestUsage(**u) for u in raw.get("usage", []) if isinstance(u, dict)]
+            tool_ledger = dict(raw.get("tool_ledger", {})) if isinstance(raw.get("tool_ledger"), dict) else {}
+            pause_raw = raw.get("pause")
+            state = str(raw.get("state") or ("paused" if pause_raw else "running"))
+            record = TurnRecord(
+                _deserialize_messages(raw.get("messages", [])),
+                str(raw.get("turn_id") or uuid4().hex),
+                usage=usage,
+                model_requests=int(raw.get("model_requests", 0)),
+                state=state,
+                current_step=int(raw.get("current_step", 0)),
+                retry_count=int(raw.get("retry_count", 0)),
+                tool_ledger=tool_ledger,
+            )
             if (saved_mode := str(raw.get("mode", ""))) in SESSION_MODES:
                 self._mode = saved_mode
-            driver = self._make_driver(record, resume_pause=waiting)
-            self._active = _ActiveTurn(record, driver, waiting=next(driver), goal_remaining_rounds=int(raw.get("goal_remaining_rounds", 0)))
+            token = CancellationToken()
+            self._cancel_token = token
+            if isinstance(pause_raw, dict) and pause_raw.get("type"):
+                ptype = pause_raw.get("type")
+                if ptype == "approval":
+                    waiting: TurnPause = ApprovalRequest(ToolCall(**pause_raw["call"]), str(pause_raw.get("preview", "")), str(pause_raw.get("kind", "tool")), bool(pause_raw.get("elevated", False)))
+                elif ptype == "clarification":
+                    waiting = ClarificationRequest(ToolCall(**pause_raw["call"]), str(pause_raw.get("question", "")), tuple(str(x) for x in pause_raw.get("options", ())), bool(pause_raw.get("allow_custom", True)))
+                elif ptype == "retry":
+                    waiting = RetryRequest(str(pause_raw.get("message", "模型请求中断，可重试。")))
+                else:
+                    return
+                driver = self._make_driver(record, resume_pause=waiting, cancel_token=token)
+                self._active = _ActiveTurn(
+                    record,
+                    driver,
+                    waiting=next(driver),
+                    goal_remaining_rounds=int(raw.get("goal_remaining_rounds", 0)),
+                    cancel_token=token,
+                )
+            elif state == "running":
+                if self._lease is not None and not self._lease.is_expired():
+                    return
+                driver = self._make_driver(record, cancel_token=token)
+                self._active = _ActiveTurn(
+                    record,
+                    driver,
+                    waiting=None,
+                    goal_remaining_rounds=int(raw.get("goal_remaining_rounds", 0)),
+                    cancel_token=token,
+                    pending_resume=True,
+                )
         except Exception:
             logging.getLogger(__name__).warning("Skipping invalid checkpoint file %s", self._checkpoint_path)
 
@@ -331,6 +497,25 @@ class ChatSession:
             return sid, [TurnRecord(_deserialize_messages(t["messages"]), t.get("turn_id") or uuid4().hex) for t in turns], mode
         except (OSError, ValueError, KeyError, TypeError) as error:
             raise RuntimeError(f"无法恢复会话历史 {path}: {error}") from error
+
+
+def _format_replan_exhausted(reply: str, state) -> str:
+    completed = [s.title for s in state.plan_steps if s.status == "completed"]
+    blocked = [
+        f"{s.title}（{s.status}{f': {s.note}' if s.note else ''}）"
+        for s in state.plan_steps
+        if s.status in {"failed", "blocked"}
+    ]
+    lines = [
+        reply,
+        "",
+        "---",
+        f"[Goal 已停止自动推进：已达到最大重规划上限（{state.replan_count}/{state.max_replans}）]",
+        f"已完成进度：{'、'.join(completed) if completed else '无'}",
+        f"阻塞/失败原因：{'；'.join(blocked) if blocked else '连续多轮未能推进未完成步骤'}",
+        "请人工介入排查阻塞项后继续。",
+    ]
+    return "\n".join(lines)
 
 
 def _serialize_messages(messages: list[Message]) -> list[dict]:

@@ -541,6 +541,12 @@ def _safe_run_turn(
 ) -> None:
     try:
         show_result(session, starter(), permission_mode=permission_mode, read_input=read_fn)
+    except KeyboardInterrupt:
+        session.request_cancel()
+        if color:
+            _console(file=sys.stderr).print("[bold #f59e0b]⏹ 已中断当前轮次。[/]")
+        else:
+            print("已中断当前轮次。", file=sys.stderr)
     except (ValueError, RuntimeError, OSError) as error:
         if color:
             _console(file=sys.stderr).print(Panel(Text(str(error)), title="[bold #ef4444]本轮失败[/]", border_style="#ef4444", box=box.ROUNDED))

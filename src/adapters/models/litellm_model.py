@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 import json
+import math
 import os
 from pathlib import Path
 import warnings
@@ -31,6 +32,11 @@ def load_model_config(config_path: Path) -> dict:
     config = json.loads(config_path.read_text(encoding="utf-8"))
     if not isinstance(config, dict) or not isinstance(config.get("models"), dict):
         raise ValueError("模型配置需要包含 models 对象。")
+    if config.get("context_budget") is not None and not isinstance(config["context_budget"], dict):
+        raise ValueError("context_budget 配置必须是对象。")
+    for alias, entry in config["models"].items():
+        if isinstance(entry, dict) and entry.get("context_budget") is not None and not isinstance(entry["context_budget"], dict):
+            raise ValueError(f"模型 {alias} 的 context_budget 配置必须是对象。")
     return config
 
 
@@ -47,6 +53,20 @@ def model_labels(config: dict) -> dict[str, str]:
             label += "（缺少密钥）"
         labels[alias] = label
     return labels
+
+
+def _extract_cost_usd(response: object, usage: object) -> float:
+    hidden = getattr(response, "_hidden_params", None)
+    candidates = [
+        hidden.get("response_cost") if isinstance(hidden, dict) else None,
+        getattr(response, "response_cost", None),
+        getattr(usage, "cost", None),
+        getattr(usage, "cost_usd", None),
+    ]
+    for value in candidates:
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0:
+            return float(value)
+    return 0.0
 
 
 def _non_empty_str(val: object, err: str) -> str:
@@ -125,6 +145,7 @@ def create_model(config: dict, alias: str) -> Complete:
                 output_tokens=getattr(usage, "completion_tokens", None),
                 cached_input_tokens=cached,
                 tool_schema_bytes=schema_size(tools) if tools else 0,
+                cost_usd=_extract_cost_usd(response, usage),
             ),
         )
 

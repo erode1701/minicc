@@ -4,13 +4,19 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
+import logging
+from pathlib import Path
 from time import monotonic
 from typing import Any, Literal, TypedDict
 from uuid import uuid4
 
-from src.harness.tools.base import BaseTool, ToolCall, ToolResult, ToolTimeout
+from src.harness.tools.base import BaseTool, CancellationToken, ToolCall, ToolCancelled, ToolResult, ToolTimeout
 from src.harness.tools.executor import PendingApproval, PendingClarification, ToolExecutor, fingerprint_arguments
 from src.harness.tools.registry import ToolRegistry
+
+logger = logging.getLogger(__name__)
+_INVALID_ARG_CODES = frozenset({"INVALID_JSON", "INVALID_ARGUMENTS", "ARGUMENTS_TOO_LARGE"})
+_CIRCUIT_BREAKER_THRESHOLD = 3
 
 
 class _MessageContent(TypedDict, total=False):
@@ -31,6 +37,7 @@ class RequestUsage:
     output_tokens: int | None
     cached_input_tokens: int | None
     tool_schema_bytes: int
+    cost_usd: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -91,6 +98,8 @@ class TurnLimits:
     requests: int = 40
     tool_attempts: int = 80
     seconds: float = 900
+    max_total_tokens: int | None = None
+    max_cost_usd: float | None = None
 
 
 @dataclass
@@ -100,6 +109,20 @@ class TurnRecord:
     usage: list[RequestUsage] = field(default_factory=list)
     model_requests: int = 0
     context_traces: list[dict] = field(default_factory=list)
+    state: str = "running"
+    current_step: int = 0
+    retry_count: int = 0
+    tool_ledger: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
+def _is_oscillation_loop(history: list[tuple[str, str]], candidate: tuple[str, str]) -> bool:
+    seq = [*history, candidate]
+    for period in (2, 3):
+        if len(seq) >= period * 2:
+            tail = seq[-period:]
+            if tail == seq[-period * 2 : -period] and len(set(tail)) > 1:
+                return True
+    return False
 
 
 def run_turn(
@@ -114,22 +137,42 @@ def run_turn(
     approval_policy: Callable[[], str] | None = None,
     mode: str = "normal",
     resume_pause: TurnPause | None = None,
+    cancel_token: CancellationToken | None = None,
+    artifact_dir: Path | None = None,
+    on_step_checkpoint: Callable[[TurnRecord], None] | None = None,
 ) -> TurnDriver:
     deadline = monotonic() + limits.seconds
+    turn.state = "running"
+
+    def emit_checkpoint() -> None:
+        if on_step_checkpoint is not None:
+            on_step_checkpoint(turn)
 
     def checkpoint() -> None:
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         if monotonic() >= deadline:
             raise ToolTimeout("TURN_TIMEOUT", "本轮已达到执行时间上限。")
 
     def pause(event: TurnPause) -> Generator[TurnPause, Any, Any]:
         nonlocal deadline
         started = monotonic()
+        turn.state = "paused"
+        if isinstance(event, RetryRequest):
+            turn.retry_count += 1
+        emit_checkpoint()
         decision = yield event
+        turn.state = "running"
         deadline += monotonic() - started
         return decision
 
-    executor = ToolExecutor(on_tool_start)
-    available_tools = lambda: executor.offered_tools(registry.all(mode=mode)) if registry is not None else ()
+    executor = ToolExecutor(on_tool_start, artifact_dir=artifact_dir)
+    invalid_arg_counts: dict[str, int] = {}
+    tripped_tools: set[str] = set()
+    available_tools = lambda: (
+        executor.offered_tools(tuple(t for t in registry.all(mode=mode) if t.name not in tripped_tools))
+        if registry is not None else ()
+    )
     seen_ids: set[str] = {c.call_id for m in turn.messages for c in m.get("tool_calls", ())}
     denied: set[tuple[str, str]] = set()
     active_approved_writes: set[tuple[str, str]] = set()
@@ -137,15 +180,39 @@ def run_turn(
     last_call: tuple[str, str] | None = None
     last_result: str | None = None
     repeats = 0
+    recent_calls: list[tuple[str, str]] = []
 
-    def record_outcome(call: ToolCall, key: tuple[str, str], same_call: bool, outcome: ToolResult) -> bool:
+    def mark_ledger_started(call: ToolCall, key: tuple[str, str]) -> None:
+        turn.tool_ledger[call.call_id] = {
+            "call_id": call.call_id,
+            "name": call.name,
+            "idempotency_key": f"{call.name}:{key[1]}",
+            "status": "started",
+            "result": None,
+        }
+        emit_checkpoint()
+
+    def record_outcome(call: ToolCall, key: tuple[str, str], same_call: bool, outcome: ToolResult) -> str | None:
         nonlocal last_call, last_result, repeats
-        timed_out = False
-        if outcome.error_code == "APPROVAL_DENIED":
+        stop_reason: str | None = None
+        if outcome.error_code in _INVALID_ARG_CODES:
+            count = invalid_arg_counts.get(call.name, 0) + 1
+            invalid_arg_counts[call.name] = count
+            if count >= _CIRCUIT_BREAKER_THRESHOLD:
+                tripped_tools.add(call.name)
+                outcome = ToolResult(
+                    outcome.call_id,
+                    f"{outcome.content}\n工具 {call.name} 连续 {count} 次参数非法，已触发熔断（TOOL_CIRCUIT_OPEN）并在本轮屏蔽该工具，请换用其他工具或做法。",
+                    "TOOL_CIRCUIT_OPEN",
+                )
+        elif outcome.error_code == "APPROVAL_DENIED":
             denied.add(key)
         elif outcome.error_code == "TURN_TIMEOUT":
-            timed_out = True
+            stop_reason = "timeout"
+        elif outcome.error_code == "TOOL_CANCELLED":
+            stop_reason = "cancelled"
         elif outcome.error_code is None:
+            invalid_arg_counts.pop(call.name, None)
             if call.name in {"write", "edit"}:
                 active_approved_writes.add(key)
             elif call.name == "bash":
@@ -157,21 +224,35 @@ def run_turn(
             last_call, last_result = key, result
         if repeats == 3 and result == last_result and not result.startswith("[REPEATED_CALL]"):
             result += "\n该调用已多次得到相同结果，请换一种做法。"
+        if outcome.error_code != "OSCILLATION_LOOP":
+            recent_calls.append(key)
+            if len(recent_calls) > 12:
+                del recent_calls[:-12]
         if on_tool_result is not None:
             try:
                 on_tool_result(call, outcome)
-            except Exception:
-                pass
+            except Exception as obs_error:
+                logger.debug("Tool result observer failed for %s: %s", call.name, obs_error)
+        turn.tool_ledger[call.call_id] = {
+            "call_id": call.call_id,
+            "name": call.name,
+            "idempotency_key": f"{call.name}:{key[1]}",
+            "status": "completed",
+            "result": result,
+        }
         turn.messages.append({"role": "tool", "content": result, "call_id": outcome.call_id})
-        return timed_out
+        emit_checkpoint()
+        return stop_reason
 
-    def execute_batch(calls: tuple[ToolCall, ...], offered: tuple[BaseTool, ...]) -> Generator[TurnPause, Any, bool]:
+    def execute_batch(calls: tuple[ToolCall, ...], offered: tuple[BaseTool, ...]) -> Generator[TurnPause, Any, str | None]:
         nonlocal attempts
-        timed_out = False
+        stop_reason: str | None = None
         for call in calls:
             key = (call.name, fingerprint_arguments(call.arguments))
             same_call = key == last_call
-            if monotonic() >= deadline:
+            if cancel_token is not None and cancel_token.is_cancelled:
+                outcome = ToolResult(call.call_id, "操作已取消。", "TOOL_CANCELLED")
+            elif monotonic() >= deadline:
                 outcome = ToolResult(call.call_id, "本轮已达到执行时间上限。", "TURN_TIMEOUT")
             elif attempts >= limits.tool_attempts:
                 outcome = ToolResult(call.call_id, "本轮剩余工具预算不足。", "TOOL_BUDGET")
@@ -183,8 +264,15 @@ def run_turn(
                     outcome = ToolResult(call.call_id, "本轮已执行过这项获批操作。请检查已有结果。", "DUPLICATE_APPROVED_CALL")
                 elif same_call and repeats >= 3:
                     outcome = ToolResult(call.call_id, "相同调用多次没有新结果。请换一种做法。", "REPEATED_CALL")
+                elif _is_oscillation_loop(recent_calls, key):
+                    outcome = ToolResult(
+                        call.call_id,
+                        "检测到周期性震荡调用循环，请停止重复交替调用并换用其他做法或汇总当前进展。",
+                        "OSCILLATION_LOOP",
+                    )
                 else:
-                    step = executor.execute(call, offered, checkpoint)
+                    mark_ledger_started(call, key)
+                    step = executor.execute(call, offered, checkpoint, cancel_token=cancel_token)
                     policy = approval_policy() if approval_policy is not None else "ask"
                     if isinstance(step, PendingApproval):
                         if (step.elevated or step.kind == "plan") and policy != "deny":
@@ -193,7 +281,9 @@ def run_turn(
                             approved = policy == "approve"
                         else:
                             approved = (yield from pause(ApprovalRequest(step.call, step.preview, step.kind, step.elevated))) is True
-                        outcome = executor.resume(step, approved, checkpoint)
+                        if approved:
+                            mark_ledger_started(call, key)
+                        outcome = executor.resume(step, approved, checkpoint, cancel_token=cancel_token)
                     elif isinstance(step, PendingClarification):
                         if policy == "deny":
                             outcome = ToolResult(
@@ -206,9 +296,16 @@ def run_turn(
                             outcome = executor.resume_clarification(step, str(ans or ""))
                     else:
                         outcome = step
-            if record_outcome(call, key, same_call, outcome):
-                timed_out = True
-        return timed_out
+            if reason := record_outcome(call, key, same_call, outcome):
+                stop_reason = stop_reason or reason
+        return stop_reason
+
+    def _stop_message(reason: str) -> str:
+        turn.state = "failed"
+        emit_checkpoint()
+        if reason == "cancelled":
+            return "本轮已取消。已完成的工具结果已保留。"
+        return "本轮已达到执行时间上限。已完成的工具结果已保留。"
 
     if resume_pause is not None:
         # Always yield first so checkpoint restoration during __init__ has zero side effects.
@@ -222,24 +319,72 @@ def run_turn(
                 if decision is not True:
                     outcome = ToolResult(call.call_id, "用户拒绝了这个操作。请勿原样再次请求。", "APPROVAL_DENIED")
                 else:
-                    step = executor.execute(call, offered_now, checkpoint)
-                    outcome = executor.resume(step, True, checkpoint) if isinstance(step, PendingApproval) else step
+                    mark_ledger_started(call, key)
+                    step = executor.execute(call, offered_now, checkpoint, cancel_token=cancel_token)
+                    outcome = (
+                        executor.resume(step, True, checkpoint, cancel_token=cancel_token)
+                        if isinstance(step, PendingApproval) else step
+                    )
             else:
                 cleaned = str(decision or "").strip()
                 outcome = (
                     ToolResult(call.call_id, f"用户回答：{cleaned}")
                     if cleaned else ToolResult(call.call_id, "用户未提供回答。", "CLARIFICATION_EMPTY")
                 )
-            if record_outcome(call, key, key == last_call, outcome):
-                return "本轮已达到执行时间上限。已完成的工具结果已保留。"
+            if reason := record_outcome(call, key, key == last_call, outcome):
+                return _stop_message(reason)
             answered = {m["call_id"] for m in turn.messages if m["role"] == "tool"}
             last_asst = next((m for m in reversed(turn.messages) if m["role"] == "assistant"), None)
             rest_calls = tuple(c for c in (last_asst.get("tool_calls", ()) if last_asst else ()) if c.call_id not in answered)
-            if rest_calls and (yield from execute_batch(rest_calls, offered_now)):
-                return "本轮已达到执行时间上限。已完成的工具结果已保留。"
+            if rest_calls and (reason := (yield from execute_batch(rest_calls, offered_now))):
+                return _stop_message(reason)
+    elif turn.messages and turn.messages[-1]["role"] == "assistant" and turn.messages[-1].get("tool_calls"):
+        # Crash recovery from a running checkpoint: reconcile WAL tool_ledger before next model request.
+        answered = {m["call_id"] for m in turn.messages if m["role"] == "tool"}
+        pending_calls = tuple(c for c in turn.messages[-1].get("tool_calls", ()) if c.call_id not in answered)
+        if pending_calls:
+            offered_now = available_tools()
+            for call in pending_calls:
+                key = (call.name, fingerprint_arguments(call.arguments))
+                entry = turn.tool_ledger.get(call.call_id)
+                if isinstance(entry, dict) and entry.get("status") == "completed":
+                    cached = str(entry.get("result") or "")
+                    turn.messages.append({"role": "tool", "content": cached, "call_id": call.call_id})
+                    attempts += 1
+                    emit_checkpoint()
+                elif isinstance(entry, dict) and entry.get("status") == "started":
+                    tool_obj = registry.get(call.name) if registry is not None else None
+                    if tool_obj is not None and (tool_obj.read_only or tool_obj.idempotent):
+                        if reason := (yield from execute_batch((call,), offered_now)):
+                            return _stop_message(reason)
+                    else:
+                        preview = f"检测到上次崩溃前已开始但未确认完成的副作用操作 {call.name}({call.arguments})，请确认是否重新执行。"
+                        approved = (yield from pause(ApprovalRequest(call, preview, kind="tool", elevated=True))) is True
+                        if approved:
+                            if reason := (yield from execute_batch((call,), offered_now)):
+                                return _stop_message(reason)
+                        else:
+                            attempts += 1
+                            outcome = ToolResult(call.call_id, "用户拒绝重复执行中断的副作用操作。", "APPROVAL_DENIED")
+                            if reason := record_outcome(call, key, False, outcome):
+                                return _stop_message(reason)
+                else:
+                    if reason := (yield from execute_batch((call,), offered_now)):
+                        return _stop_message(reason)
 
     while turn.model_requests < limits.requests:
-        final_only = attempts >= limits.tool_attempts or turn.model_requests == limits.requests - 1
+        if cancel_token is not None and cancel_token.is_cancelled:
+            return _stop_message("cancelled")
+        total_tokens = sum((u.input_tokens or 0) + (u.output_tokens or 0) for u in turn.usage)
+        total_cost = sum(float(u.cost_usd or 0.0) for u in turn.usage)
+        token_budget_hit = limits.max_total_tokens is not None and total_tokens >= limits.max_total_tokens
+        cost_budget_hit = limits.max_cost_usd is not None and total_cost >= limits.max_cost_usd
+        final_only = (
+            attempts >= limits.tool_attempts
+            or turn.model_requests == limits.requests - 1
+            or token_budget_hit
+            or cost_budget_hit
+        )
         offered = () if final_only else available_tools()
         messages: list[Message] = [
             *([{"role": "system", "content": _TOOL_APPROVAL_POLICY}] if registry is not None else []),
@@ -256,6 +401,7 @@ def run_turn(
             checkpoint()
             turn.model_requests += 1
             reply = complete(messages, offered, min(60, max(0.001, deadline - monotonic())))
+            turn.current_step += 1
             if reply.usage is not None:
                 turn.usage.append(reply.usage)
                 if trace:
@@ -269,14 +415,20 @@ def run_turn(
             if callable(rec := trace.pop("_record", None)):
                 rec(trace)
             checkpoint()
+        except ToolCancelled:
+            if callable(rec := trace.pop("_record", None)):
+                rec(trace)
+            return _stop_message("cancelled")
         except ToolTimeout:
             if callable(rec := trace.pop("_record", None)):
                 rec(trace)
-            return "本轮已达到执行时间上限。已完成的工具结果已保留。"
+            return _stop_message("timeout")
         except ModelRequestError as error:
             if callable(rec := trace.pop("_record", None)):
                 rec(trace)
             if final_only:
+                turn.state = "failed"
+                emit_checkpoint()
                 return f"本轮停止。{error}已完成的工具结果已保留。"
             yield from pause(RetryRequest(str(error)))
             continue
@@ -284,8 +436,12 @@ def run_turn(
         if not reply.calls:
             if not isinstance(reply.content, str) or not reply.content.strip():
                 raise ValueError("模型没有返回可显示的回复。")
+            turn.state = "done"
+            emit_checkpoint()
             return reply.content
         if final_only or registry is None:
+            turn.state = "done"
+            emit_checkpoint()
             return "本轮已达到工具预算上限。已完成的工具结果已保留。"
 
         batch_ids = {c.call_id for c in reply.calls}
@@ -293,7 +449,10 @@ def run_turn(
             raise ValueError("模型返回了无效或重复的工具调用 ID，本轮已停止。")
         seen_ids.update(batch_ids)
         turn.messages.append({"role": "assistant", "content": reply.content, "tool_calls": reply.calls})
-        if (yield from execute_batch(reply.calls, offered)):
-            return "本轮已达到执行时间上限。已完成的工具结果已保留。"
+        emit_checkpoint()
+        if reason := (yield from execute_batch(reply.calls, offered)):
+            return _stop_message(reason)
 
+    turn.state = "failed"
+    emit_checkpoint()
     return "本轮已达到模型请求上限。"

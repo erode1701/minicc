@@ -15,7 +15,7 @@ from threading import Lock
 from time import monotonic
 
 from src.adapters.storage.json_file import load_disabled, save_disabled
-from src.harness.tools.base import ApprovalAction, ApprovalSpec, BaseTool, ToolFailure, ToolTimeout
+from src.harness.tools.base import ApprovalAction, ApprovalSpec, BaseTool, ToolCancelled, ToolFailure, ToolTimeout
 from src.harness.tools.registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
@@ -82,7 +82,26 @@ class McpStdioClient:
         self._send({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
         self._initialized = True
 
-    def _request_unlocked(self, method: str, params: dict, *, timeout: float) -> dict:
+    def _send_cancelled_notification(self, req_id: int, reason: str) -> None:
+        try:
+            self._send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": {"requestId": req_id, "reason": reason},
+                }
+            )
+        except (OSError, RuntimeError) as error:
+            logger.debug("Failed to send MCP cancellation notification to %s: %s", self.config.name, error)
+
+    def _request_unlocked(
+        self,
+        method: str,
+        params: dict,
+        *,
+        timeout: float,
+        checkpoint: Callable[[], None] | None = None,
+    ) -> dict:
         if self._process is None or self._process.stdout is None:
             raise RuntimeError("MCP Server 未启动。")
         req_id = self._next_id
@@ -94,8 +113,11 @@ class McpStdioClient:
         buffer, deadline = bytearray(), monotonic() + timeout
         try:
             while True:
+                if checkpoint is not None:
+                    checkpoint()
                 remaining = deadline - monotonic()
                 if remaining <= 0:
+                    self._send_cancelled_notification(req_id, "timeout")
                     raise TimeoutError(f"MCP Server {self.config.name!r} 请求 {method} 超时。")
                 events = selector.select(min(0.1, remaining))
                 if not events:
@@ -121,6 +143,9 @@ class McpStdioClient:
                             raise RuntimeError(f"MCP 错误: {err.get('message', err) if isinstance(err, dict) else err}")
                         res = msg.get("result")
                         return res if isinstance(res, dict) else {"value": res}
+        except (ToolCancelled, ToolTimeout) as error:
+            self._send_cancelled_notification(req_id, str(error))
+            raise
         finally:
             selector.close()
 
@@ -130,10 +155,22 @@ class McpStdioClient:
             tools = self._request_unlocked("tools/list", {}, timeout=self.config.timeout).get("tools", [])
             return [i for i in tools if isinstance(i, dict)] if isinstance(tools, list) else []
 
-    def call_tool(self, name: str, arguments: dict, *, timeout: float | None = None) -> str:
+    def call_tool(
+        self,
+        name: str,
+        arguments: dict,
+        *,
+        timeout: float | None = None,
+        checkpoint: Callable[[], None] | None = None,
+    ) -> str:
         with self._lock:
             self._ensure_started()
-            res = self._request_unlocked("tools/call", {"name": name, "arguments": arguments}, timeout=timeout or self.config.timeout)
+            res = self._request_unlocked(
+                "tools/call",
+                {"name": name, "arguments": arguments},
+                timeout=timeout or self.config.timeout,
+                checkpoint=checkpoint,
+            )
             items = res.get("content", [])
             if isinstance(items, list):
                 texts = [i["text"] if isinstance(i, dict) and isinstance(i.get("text"), str) else json.dumps(i, ensure_ascii=False) for i in items]
@@ -175,6 +212,7 @@ class McpTool(BaseTool):
         self.description = (description or f"MCP tool {remote_name} from {server_name}").strip()
         self.parameters = {"type": "object", "properties": {}, **(input_schema if isinstance(input_schema, dict) else {})}
         self.read_only, self.requires_approval = read_only, not read_only
+        self.timeout_seconds = client.config.timeout
 
     def approval(self, arguments: dict, checkpoint: Callable[[], None]) -> ApprovalAction | None:
         if not self.requires_approval:
@@ -186,8 +224,8 @@ class McpTool(BaseTool):
     def execute(self, arguments: dict, checkpoint: Callable[[], None]) -> str:
         checkpoint()
         try:
-            return self.client.call_tool(self.remote_name, arguments)
-        except ToolFailure:
+            return self.client.call_tool(self.remote_name, arguments, checkpoint=checkpoint)
+        except (ToolFailure, ToolTimeout, ToolCancelled):
             raise
         except TimeoutError as error:
             raise ToolTimeout("TOOL_TIMEOUT", str(error)) from error

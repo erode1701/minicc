@@ -16,6 +16,20 @@ from src.harness.retrieval.lexical import normalize_whitespace, tokenize
 MEMORY_CATEGORIES = {"user_preference", "user_correction", "project_fact", "decision", "procedure", "reference"}
 MEMORY_SOURCES = {"user_instruction", "user_correction", "confirmed_decision", "agent_extraction", "user_edit"}
 MEMORY_RELATIONS = {"new", "duplicate", "supplement", "supersede", "time_update", "conflict", "uncertain"}
+SOURCE_PRIORITY: dict[str, int] = {
+    "user_edit": 5,
+    "user_correction": 4,
+    "confirmed_decision": 3,
+    "user_instruction": 2,
+    "agent_extraction": 1,
+}
+SOURCE_DEFAULT_CONFIDENCE: dict[str, float] = {
+    "user_edit": 0.98,
+    "user_correction": 0.92,
+    "confirmed_decision": 0.85,
+    "user_instruction": 0.78,
+    "agent_extraction": 0.55,
+}
 _COMPATIBLE_GROUPS = ({"user_preference", "user_correction"}, {"project_fact", "decision", "procedure"})
 SENSITIVE = re.compile(
     r"(?i)(?:api[_ -]?key|secret|password|passwd|token|credential|private[_ -]?key)\s*[:=]\s*\S+"
@@ -26,6 +40,37 @@ SENSITIVE = re.compile(
 
 def now_utc() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_utc(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _is_expired(item: "Memory", now: datetime) -> bool:
+    if not item.valid_until:
+        return False
+    expiry = _parse_utc(item.valid_until)
+    return expiry <= now if expiry is not None else item.valid_until <= now.isoformat()
+
+
+def _conflict_rank_key(item: "Memory") -> tuple[int, float, float]:
+    ts = _parse_utc(item.effective_at or item.created_at)
+    return (
+        SOURCE_PRIORITY.get(item.source_type, 0),
+        float(item.confidence),
+        ts.timestamp() if ts is not None else 0.0,
+    )
+
+
+def arbitrate_conflict(memories: list["Memory"]) -> list["Memory"]:
+    """Rank conflicting memories by (source_priority, confidence, effective_at) descending."""
+    return sorted(memories, key=_conflict_rank_key, reverse=True)
 
 
 def _serialized(method):
@@ -81,6 +126,7 @@ class Memory:
     embedding: list[float] | None = None
     embedding_model: str | None = None
     sources: list[dict] = field(default_factory=list)
+    confidence: float = 0.55
 
 
 class MemoryStore:
@@ -91,14 +137,21 @@ class MemoryStore:
             raise ValueError("记忆范围必须是 global 或 project。")
         self.path, self.scope = path, scope
 
-    def list(self, *, include_history: bool = False, include_deleted: bool = False) -> list[Memory]:
+    def list(self, *, include_history: bool = False, include_deleted: bool = False, include_expired: bool = False) -> list[Memory]:
+        now = datetime.now(timezone.utc)
         visible = []
         for item in self._read_all():
             if not item.active or item.status == "deleted":
                 if include_deleted:
                     visible.append(item)
-            elif item.status != "superseded" or include_history:
-                visible.append(item)
+                continue
+            if item.status == "superseded":
+                if include_history:
+                    visible.append(item)
+                continue
+            if not include_expired and _is_expired(item, now):
+                continue
+            visible.append(item)
         return visible
 
     def get(self, memory_id: str, *, include_deleted: bool = False) -> Memory:
@@ -151,6 +204,7 @@ class MemoryStore:
         )
         if duplicate is not None:
             self._add_source(duplicate, source_type, source_ref)
+            duplicate.confidence = min(1.0, round(max(duplicate.confidence, SOURCE_DEFAULT_CONFIDENCE.get(source_type, 0.55)) + 0.05, 4))
             duplicate.updated_at = now_utc()
             self._write(all_items)
             return duplicate, "duplicate"
@@ -170,15 +224,16 @@ class MemoryStore:
                 raise ValueError("duplicate 操作必须指定单条兼容类别的相关记忆。")
             target = related[0]
             self._add_source(target, source_type, source_ref)
+            target.confidence = min(1.0, round(max(target.confidence, SOURCE_DEFAULT_CONFIDENCE.get(source_type, 0.55)) + 0.05, 4))
             target.updated_at = now_utc()
             self._write(all_items)
             return target, "duplicate"
         if relation in {"supersede", "time_update"} and any(not _compatible(i.category, category) for i in related):
             raise ValueError("重复或取代关系必须是同一或兼容的记忆类别。")
         if relation == "supersede":
-            if source_type not in {"user_instruction", "user_correction", "confirmed_decision"}:
-                raise ValueError("只有用户明确指示、纠正或确认的决定才能取代长期记忆。")
-            if not _trusted_source(source_ref, source_type):
+            if source_type == "agent_extraction":
+                relation = "conflict"
+            elif not _trusted_source(source_ref, source_type):
                 raise ValueError("取代记忆需要来自当前用户明确指示或纠正的可信来源。")
 
         now = now_utc()
@@ -200,6 +255,7 @@ class MemoryStore:
             related=[{"relation": relation, "memory_id": item.id} for item in related],
             embedding=embedding,
             embedding_model=embedding_model,
+            confidence=SOURCE_DEFAULT_CONFIDENCE.get(source_type, 0.55),
         )
         self._add_source(new_item, source_type, source_ref)
 
@@ -240,11 +296,12 @@ class MemoryStore:
         item.history.append({
             "content": item.content, "source_type": item.source_type, "source_ref": item.source_ref,
             "updated_at": item.updated_at, "sources": list(item.sources), "status": item.status,
-            "effective_at": item.effective_at, "valid_until": item.valid_until,
+            "effective_at": item.effective_at, "valid_until": item.valid_until, "confidence": item.confidence,
         })
         item.content = content
         item.keywords, item.entities = _extract_terms(content)
         item.source_type, item.source_ref, item.updated_at = "user_edit", None, now_utc()
+        item.confidence = SOURCE_DEFAULT_CONFIDENCE["user_edit"]
         self._add_source(item, "user_edit", None)
         item.embedding, item.embedding_model = embedding, embedding_model
         self._write(items)
@@ -308,7 +365,12 @@ class MemoryStore:
             raise RuntimeError(f"记忆文件格式无效：{self.path}")
         allowed = {f.name for f in fields(Memory)}
         try:
-            items = [Memory(**{k: v for k, v in entry.items() if k in allowed}) for entry in raw]
+            items = []
+            for entry in raw:
+                kwargs = {k: v for k, v in entry.items() if k in allowed}
+                if "confidence" not in kwargs:
+                    kwargs["confidence"] = SOURCE_DEFAULT_CONFIDENCE.get(kwargs.get("source_type", ""), 0.55)
+                items.append(Memory(**kwargs))
         except (AttributeError, TypeError, KeyError) as error:
             raise RuntimeError(f"记忆文件记录格式无效：{self.path}") from error
         for item in items:

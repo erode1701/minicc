@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import logging
 from pathlib import Path
 
-from src.harness.memory.store import MEMORY_CATEGORIES, Memory, MemoryStore
+from src.harness.memory.store import MEMORY_CATEGORIES, Memory, MemoryStore, arbitrate_conflict
 from src.harness.retrieval.lexical import (
     blend_hybrid_score,
     bm25_score,
@@ -68,6 +68,18 @@ def rank_memories(
             if m.conflict_group in groups and m.id not in selected_ids:
                 selected.append(by_id.get(m.id) or MemoryHit(m, 0.0, ("unresolved conflict peer",)))
                 selected_ids.add(m.id)
+        hit_by_id = {h.memory.id: h for h in selected}
+        ordered: list[MemoryHit] = []
+        emitted_groups: set[str] = set()
+        for h in selected:
+            grp = h.memory.conflict_group
+            if not grp:
+                ordered.append(h)
+            elif grp not in emitted_groups:
+                emitted_groups.add(grp)
+                peers = [x.memory for x in selected if x.memory.conflict_group == grp]
+                ordered.extend(hit_by_id[m.id] for m in arbitrate_conflict(peers))
+        selected = ordered
     return selected
 
 
@@ -124,6 +136,18 @@ class MemoryManager:
 
     def delete(self, scope: str, memory_id: str) -> None:
         self._store(scope).delete(memory_id)
+
+    def forget(self, memory_id: str, *, scope: str | None = None) -> tuple[str, str]:
+        names = (scope,) if scope is not None else ("project", "global")
+        for name in names:
+            store = self._store(name)
+            try:
+                item = store.get(memory_id)
+            except KeyError:
+                continue
+            store.delete(item.id)
+            return name, item.id
+        raise KeyError("没有找到这条记忆。")
 
     def resolve(self, scope: str, memory_id: str) -> Memory:
         return self._store(scope).resolve(memory_id)

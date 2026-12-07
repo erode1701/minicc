@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import shlex
 import sys
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from uuid import uuid4
 
 from src.adapters.mcp.client import McpManager, McpServerConfig, McpStdioClient
 from src.adapters.sandbox.executor import SandboxPolicy, build_seatbelt_profile, sandbox_available
@@ -300,9 +303,7 @@ class RefactorHarnessTests(TestCase):
         self.assertEqual(parent_tool_ids, ["sub-1"])
 
     def test_macos_sandbox_blocks_writes_outside_workspace_and_elevated_forces_approval(self) -> None:
-        outside_dir = Path(self.temp.name) / "outside"
-        outside_dir.mkdir()
-        outside_file = outside_dir / "forbidden.txt"
+        outside_file = Path.home() / f".minicc-sandbox-probe-{os.getpid()}-{uuid4().hex}.txt"
 
         policy = SandboxPolicy(workspace=self.root)
         profile = build_seatbelt_profile(policy)
@@ -323,12 +324,18 @@ class RefactorHarnessTests(TestCase):
         self.assertEqual(session.answer_approval(True), "done")
 
         if sandbox_available():
-            # Verify macOS sandbox-exec actually blocks writing to outside_file
+            # Verify macOS sandbox-exec actually blocks writing to a real path outside workspace/temp/~/.minicc
             tool = BashTool(self.root)
-            action = tool.approval({"command": f"echo hacked > {outside_file}"}, lambda: None)
-            with self.assertRaises(Exception):
-                action.execute(lambda: None)
-            self.assertFalse(outside_file.exists())
+            action = tool.approval(
+                {"command": f"echo hacked > {shlex.quote(str(outside_file))}"},
+                lambda: None,
+            )
+            try:
+                with self.assertRaises(Exception):
+                    action.execute(lambda: None)
+                self.assertFalse(outside_file.exists())
+            finally:
+                outside_file.unlink(missing_ok=True)
 
     def test_mcp_stdio_client_discovers_and_invokes_remote_tools(self) -> None:
         server_script = Path(self.temp.name) / "mock_mcp_server.py"

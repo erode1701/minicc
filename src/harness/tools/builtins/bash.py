@@ -15,7 +15,7 @@ from src.adapters.sandbox.executor import SandboxPolicy, sandbox_available, wrap
 from src.harness.tools.base import ApprovalAction, ApprovalSpec, BaseTool, ToolFailure, ToolTimeout
 
 _MAX_COMMAND = 7_000
-_MAX_OUTPUT = 16 * 1024
+_MAX_OUTPUT = 256 * 1024
 _COMMAND_TIMEOUT = 300
 
 
@@ -28,6 +28,7 @@ class BashTool(BaseTool):
     )
     requires_approval = True
     read_only = False
+    timeout_seconds: float | None = 300.0
     parameters = {
         "type": "object",
         "properties": {
@@ -138,7 +139,7 @@ def _run_bash(
 
     text = output.decode("utf-8", errors="replace").strip()
     if truncated:
-        raise ToolFailure("BASH_OUTPUT_LIMIT", text + "\n[输出超过 16 KiB，进程组已停止。]")
+        raise ToolFailure("BASH_OUTPUT_LIMIT", text + "\n[输出超过 256 KiB，进程组已停止。]")
     if process.returncode:
         raise ToolFailure(f"BASH_EXIT_{process.returncode}", f"Bash 退出码：{process.returncode}" + (f"\n{text}" if text else ""))
     return text or "命令执行成功，没有输出。"

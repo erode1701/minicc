@@ -6,21 +6,49 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
 import json
+from threading import Event
 from typing import Protocol
 
 
 class ToolFailure(Exception):
     """Expected, safe-to-return failure from a tool operation."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, *, retryable: bool = False) -> None:
         super().__init__(message)
         self.code = code
+        self.retryable = retryable
 
 
 class ToolTimeout(Exception):
     def __init__(self, code: str = "TOOL_TIMEOUT", message: str = "工具执行超时，已停止该操作。") -> None:
         super().__init__(message)
         self.code = code
+
+
+class ToolCancelled(Exception):
+    """Raised when a running tool or turn is cooperatively cancelled."""
+
+    def __init__(self, code: str = "TOOL_CANCELLED", message: str = "操作已取消。") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class CancellationToken:
+    """Thread-safe cooperative cancellation primitive."""
+
+    def __init__(self) -> None:
+        self._event = Event()
+
+    def cancel(self) -> None:
+        self._event.set()
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self._event.is_set()
+
+    def raise_if_cancelled(self) -> None:
+        if self._event.is_set():
+            raise ToolCancelled()
 
 
 @dataclass(frozen=True)
@@ -64,6 +92,8 @@ class BaseTool(ABC):
     parameters: dict
     requires_approval: bool = False
     read_only: bool = False
+    idempotent: bool = False
+    timeout_seconds: float | None = 30.0
 
     @abstractmethod
     def execute(self, arguments: dict, checkpoint: Callable[[], None]) -> str:

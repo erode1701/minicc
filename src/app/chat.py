@@ -14,7 +14,7 @@ from src.client.terminal_chat import run_terminal_chat
 from src.harness.context.assembler import ContextAssembler, ContextBudget, project_identity
 from src.harness.context.prompt import PromptCatalog
 from src.harness.memory.manager import MemoryManager
-from src.harness.memory.remember_tool import RememberMemoryTool, SearchMemoryTool
+from src.harness.memory.remember_tool import ForgetMemoryTool, RememberMemoryTool, SearchMemoryTool
 from src.harness.orchestration.subagents.runner import DelegateSubAgentTool, SubAgentRunner
 from src.harness.skills import InstallSkillTool, LoadSkillTool, SearchSkillsTool, SkillRegistry, SkillsCatalogClient
 from src.harness.tools.builtins import create_builtin_registry
@@ -61,7 +61,7 @@ def main() -> int:
         catalog = SkillsCatalogClient()
         tools = ToolRegistry() if args.chat_only else create_builtin_registry(workspace)
         tools.bind_state_path(root / "tools.json")
-        for tool in (RememberMemoryTool(memory), SearchMemoryTool(memory), SearchSkillsTool(catalog), LoadSkillTool(skills), AskUserTool(), UpdatePlanTool(task_store)):
+        for tool in (RememberMemoryTool(memory), SearchMemoryTool(memory), ForgetMemoryTool(memory), SearchSkillsTool(catalog), LoadSkillTool(skills), AskUserTool(), UpdatePlanTool(task_store)):
             tools.register(tool)
         if not args.chat_only:
             tools.register(InstallSkillTool(catalog, skills))
@@ -74,15 +74,17 @@ def main() -> int:
             context=ContextAssembler(
                 workspace,
                 memory=memory,
-                budget=ContextBudget.from_config(config.get("context_budget")),
+                budget=ContextBudget.for_model(config, model_name),
                 prompt_catalog=PromptCatalog.from_config(config.get("agent_profiles")),
                 skill_provider=skills,
+                artifact_dir=project_dir / "tool-outputs",
                 agent_id=agent_id,
                 task_store=task_store,
             ),
             history_path=project_dir / "session.json",
             checkpoint_path=project_dir / "checkpoint.json",
             mode=args.mode,
+            artifact_dir=project_dir / "tool-outputs",
         )
         if not args.chat_only:
             tools.register(DelegateSubAgentTool(SubAgentRunner(

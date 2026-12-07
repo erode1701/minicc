@@ -10,9 +10,17 @@ from src.harness.memory.manager import MemoryManager
 from src.harness.memory.store import MEMORY_CATEGORIES, MEMORY_RELATIONS
 from src.harness.tools.base import BaseTool, ToolFailure
 
-_CORRECTION_RE = re.compile(r"我纠正|更正|不对|不是这样|你说错|写错|记错|实际上是|其实我是|并不是|改成|不要再用|别再用", re.I)
-_INSTRUCTION_RE = re.compile(r"以后记住|请记住|记住这一点|记下来|以后都|从现在起|默认用|统一用|我们决定|确认采用|定下来", re.I)
-_HISTORY_RE = re.compile(r"历史|以前|过去|曾经|之前|变更|变化|原来")
+_CORRECTION_RE = re.compile(
+    r"我纠正|更正|不对|不是这样|你说错|写错|记错|实际上是|其实我是|并不是|改成|不要再用|别再用|忘掉|忘记"
+    r"|\b(?:actually|correction|correct that|forget|stop using|don't use|do not use|wrong|not right|instead of)\b",
+    re.I,
+)
+_INSTRUCTION_RE = re.compile(
+    r"以后记住|请记住|记住这一点|记下来|以后都|以后默认|从现在起|默认用|统一用|我们决定|确认采用|定下来"
+    r"|\b(?:remember|always use|prefer|from now on|by default|we decided|let's use|never use)\b",
+    re.I,
+)
+_HISTORY_RE = re.compile(r"历史|以前|过去|曾经|之前|变更|变化|原来|\b(?:history|previously|before|former|changed)\b", re.I)
 
 
 class RememberMemoryTool(BaseTool):
@@ -98,3 +106,31 @@ class SearchMemoryTool(BaseTool):
             ],
             ensure_ascii=False,
         )
+
+
+class ForgetMemoryTool(BaseTool):
+    name = "memory_forget"
+    description = "Delete an obsolete, incorrect, or unwanted durable memory by memory_id."
+    read_only = False
+    parameters = {
+        "type": "object",
+        "properties": {
+            "memory_id": {"type": "string", "minLength": 4, "maxLength": 64},
+            "scope": {"type": "string", "enum": ["global", "project"]},
+        },
+        "required": ["memory_id"],
+        "additionalProperties": False,
+    }
+
+    def __init__(self, manager: MemoryManager):
+        self.manager = manager
+
+    def execute(self, arguments: dict, checkpoint: Callable[[], None]) -> str:
+        checkpoint()
+        memory_id = str(arguments.get("memory_id") or "").strip()
+        scope = arguments.get("scope")
+        try:
+            found_scope, resolved_id = self.manager.forget(memory_id, scope=scope)
+        except (KeyError, ValueError) as error:
+            raise ToolFailure("MEMORY_NOT_FOUND", str(error)) from error
+        return f"已遗忘 {found_scope} 记忆 {resolved_id[:8]}。"
