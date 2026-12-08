@@ -1,4 +1,4 @@
-"""Read-only client for the public SkillMD catalog."""
+"""Read-only client for the public SkillMD catalog and GitHub HTTPS skill repositories."""
 
 from __future__ import annotations
 
@@ -10,14 +10,23 @@ import json
 import math
 import re
 from time import sleep
+from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from src.harness.skills.ingestion import PACKAGE_MAX_BYTES, PACKAGE_MAX_FILES, RESOURCE_LIMIT, validate_rel_path
+
 _API = "https://api.skillmd.com"
+_GITHUB_API = "https://api.github.com"
+_TRUSTED_HOSTS = frozenset({"api.skillmd.com", "api.github.com", "raw.githubusercontent.com"})
 _ID_PART = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+_GH_OWNER_REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+_GH_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 _MAX_RESPONSE_BYTES = 5 * 1024 * 1024
-JsonRequest = Callable[[str], dict]
+
+JsonRequest = Callable[[str], Any]
+TextRequest = Callable[[str], str]
 
 
 @dataclass(frozen=True)
@@ -39,15 +48,23 @@ def _valid_skill_id(skill_id: str) -> bool:
     return len(parts) == 2 and all(_ID_PART.fullmatch(p) and p not in {".", ".."} for p in parts)
 
 
+def _validate_trusted_https_url(url: str) -> str:
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or parsed.hostname not in _TRUSTED_HOSTS or parsed.port not in {None, 443}:
+        raise ValueError(f"Untrusted or non-HTTPS skill download URL: {url}")
+    return url
+
+
 class _CatalogRedirectHandler(HTTPRedirectHandler):
     def redirect_request(self, request, file, code, message, headers, new_url):
         target = urlsplit(new_url)
-        if target.scheme != "https" or target.hostname != "api.skillmd.com" or target.port not in {None, 443}:
-            raise HTTPError(request.full_url, code, "Skill catalog redirected outside its API host.", headers, file)
+        if target.scheme != "https" or target.hostname not in _TRUSTED_HOSTS or target.port not in {None, 443}:
+            raise HTTPError(request.full_url, code, "Skill catalog redirected outside trusted hosts.", headers, file)
         return super().redirect_request(request, file, code, message, headers, new_url)
 
 
-def _request_json(url: str) -> dict:
+def _request_json(url: str) -> dict | list:
+    _validate_trusted_https_url(url)
     request = Request(url, headers={"Accept": "application/json", "User-Agent": "MiniCC"})
     with build_opener(_CatalogRedirectHandler()).open(request, timeout=30 if "/bundle?" in url else 20) as resp:
         raw = resp.read(_MAX_RESPONSE_BYTES + 1)
@@ -57,12 +74,25 @@ def _request_json(url: str) -> dict:
         value = json.loads(raw)
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise RuntimeError("Skills catalog returned invalid JSON.") from error
-    if not isinstance(value, dict):
+    if not isinstance(value, (dict, list)):
         raise RuntimeError("Skills catalog returned an invalid response.")
     return value
 
 
-def _retry(requester: JsonRequest, url: str) -> dict:
+def _request_text(url: str) -> str:
+    _validate_trusted_https_url(url)
+    request = Request(url, headers={"Accept": "text/plain, */*", "User-Agent": "MiniCC"})
+    with build_opener(_CatalogRedirectHandler()).open(request, timeout=20) as resp:
+        raw = resp.read(RESOURCE_LIMIT + 1)
+    if len(raw) > RESOURCE_LIMIT:
+        raise RuntimeError("Skill file exceeds 1 MB limit.")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise RuntimeError("Skill file is not valid UTF-8 text.") from error
+
+
+def _retry(requester: Callable[[str], Any], url: str) -> Any:
     for attempt in range(2):
         try:
             return requester(url)
@@ -76,11 +106,65 @@ def _retry(requester: JsonRequest, url: str) -> dict:
     raise RuntimeError("Skills catalog request failed after retry.")
 
 
+def parse_github_spec(spec: str) -> tuple[str, str, str, str] | None:
+    """Parse github:owner/repo/path[@ref] or https://github.com/owner/repo/tree/<ref>/<path>."""
+    if not isinstance(spec, str):
+        return None
+    raw = spec.strip()
+    owner = repo = subpath = ref = ""
+
+    if raw.startswith("github:"):
+        body = raw[len("github:") :].strip()
+        if "@" in body:
+            body, ref = body.rsplit("@", 1)
+        else:
+            ref = "main"
+        parts = body.split("/")
+        if len(parts) < 2:
+            raise ValueError("GitHub skill spec must be github:owner/repo[/path][@ref].")
+        owner, repo = parts[0], parts[1]
+        subpath = "/".join(parts[2:])
+    elif raw.startswith("https://github.com/"):
+        parsed = urlsplit(raw)
+        if parsed.hostname != "github.com" or parsed.port not in {None, 443}:
+            raise ValueError("Invalid GitHub URL.")
+        segments = [seg for seg in parsed.path.split("/") if seg]
+        if len(segments) < 2:
+            raise ValueError("GitHub URL must include owner and repository.")
+        owner, repo = segments[0], segments[1]
+        if len(segments) >= 4 and segments[2] in {"tree", "blob"}:
+            ref = segments[3]
+            subpath = "/".join(segments[4:])
+        else:
+            ref = "main"
+            subpath = "/".join(segments[2:])
+    else:
+        return None
+
+    if not _GH_OWNER_REPO.fullmatch(owner) or not _GH_OWNER_REPO.fullmatch(repo):
+        raise ValueError("Invalid GitHub owner or repository name.")
+    if not _GH_REF.fullmatch(ref) or ".." in ref:
+        raise ValueError("Invalid GitHub ref.")
+    if subpath:
+        if "\\" in subpath or subpath.startswith("/"):
+            raise ValueError("Invalid GitHub skill path.")
+        sub_parts = subpath.split("/")
+        if any(p in {"", ".", ".."} for p in sub_parts):
+            raise ValueError("GitHub skill path must not contain traversal segments.")
+    return owner, repo, subpath, ref
+
+
 class SkillsCatalogClient:
     """Search and fetch public Skill packages without invoking an installer CLI."""
 
-    def __init__(self, *, request_json: JsonRequest | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        request_json: JsonRequest | None = None,
+        request_text: TextRequest | None = None,
+    ) -> None:
         self._request_json = request_json or _request_json
+        self._request_text = request_text or _request_text
 
     def search(self, query: str, *, limit: int = 5) -> tuple[SkillSearchResult, ...]:
         if not isinstance(query, str) or len(query.strip()) < 2:
@@ -110,6 +194,73 @@ class SkillsCatalogClient:
         return tuple(results)
 
     def fetch(self, skill_id: str) -> dict[str, str]:
+        gh_spec = parse_github_spec(skill_id)
+        if gh_spec is not None:
+            return self._fetch_github(*gh_spec)
+        return self._fetch_skillmd(skill_id)
+
+    def _fetch_github(self, owner: str, repo: str, subpath: str, ref: str) -> dict[str, str]:
+        encoded_path = "/".join(quote(part, safe="") for part in subpath.split("/") if part)
+        base_url = f"{_GITHUB_API}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/contents"
+        root_url = f"{base_url}/{encoded_path}?{urlencode({'ref': ref})}" if encoded_path else f"{base_url}?{urlencode({'ref': ref})}"
+        prefix = f"{subpath.rstrip('/')}/" if subpath else ""
+
+        files: dict[str, str] = {}
+        total_bytes = 0
+
+        def _walk_url(api_url: str, depth: int = 0) -> None:
+            nonlocal total_bytes
+            if depth > 6:
+                raise RuntimeError("GitHub skill directory nesting exceeds maximum depth.")
+            _validate_trusted_https_url(api_url)
+            listing = _retry(self._request_json, api_url)
+            if not isinstance(listing, list):
+                raise RuntimeError("GitHub contents API did not return a directory listing.")
+            for entry in listing:
+                if not isinstance(entry, dict):
+                    continue
+                entry_type = entry.get("type")
+                if entry_type == "symlink":
+                    raise ValueError("GitHub skill package contains a symlink, which is not allowed.")
+                if entry_type not in {"file", "dir"}:
+                    raise ValueError(f"Unsupported GitHub entry type: {entry_type}")
+                entry_path = str(entry.get("path") or "").strip()
+                if prefix and entry_path.startswith(prefix):
+                    rel_path = entry_path[len(prefix) :]
+                else:
+                    rel_path = entry_path or str(entry.get("name") or "")
+
+                if entry_type == "dir":
+                    next_url = entry.get("url")
+                    if not isinstance(next_url, str) or not next_url.strip():
+                        enc_sub = "/".join(quote(p, safe="") for p in entry_path.split("/") if p)
+                        next_url = f"{base_url}/{enc_sub}?{urlencode({'ref': ref})}"
+                    _walk_url(next_url, depth + 1)
+                    continue
+
+                normalized = validate_rel_path(rel_path, "GitHub skill package")
+                if normalized in files:
+                    raise RuntimeError("GitHub skill package contains duplicate file paths.")
+                if len(files) >= PACKAGE_MAX_FILES:
+                    raise RuntimeError("GitHub skill package exceeds 128 file limit.")
+                download_url = entry.get("download_url")
+                if not isinstance(download_url, str) or not download_url.strip():
+                    raise RuntimeError(f"GitHub file entry missing download_url: {normalized}")
+                _validate_trusted_https_url(download_url)
+                text = _retry(self._request_text, download_url)
+                if not isinstance(text, str):
+                    raise RuntimeError(f"GitHub file response is not UTF-8 text: {normalized}")
+                size = len(text.encode("utf-8"))
+                if size > RESOURCE_LIMIT or (total_bytes := total_bytes + size) > PACKAGE_MAX_BYTES:
+                    raise RuntimeError("GitHub skill package exceeds size limit.")
+                files[normalized] = text
+
+        _walk_url(root_url)
+        if "SKILL.md" not in files:
+            raise RuntimeError("GitHub skill package is missing SKILL.md.")
+        return files
+
+    def _fetch_skillmd(self, skill_id: str) -> dict[str, str]:
         if not _valid_skill_id(skill_id):
             raise ValueError("Skill ID must come from a Skills catalog search result.")
         path = "/".join(quote(part, safe="") for part in skill_id.split("/"))
@@ -118,7 +269,7 @@ class SkillsCatalogClient:
             raise RuntimeError("Skills catalog returned an invalid or unsupported Skill.")
         bundle = _retry(self._request_json, f"{_API}/api/skills/{path}/bundle?format=json")
         rows = bundle.get("files") if isinstance(bundle, dict) and bundle.get("slug") == skill_id else None
-        if not isinstance(rows, list) or len(rows) > 128:
+        if not isinstance(rows, list) or len(rows) > PACKAGE_MAX_FILES:
             raise RuntimeError("Invalid or oversized downloadable Skill package.")
         files: dict[str, str] = {}
         for row in rows:

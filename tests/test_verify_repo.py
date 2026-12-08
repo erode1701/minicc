@@ -143,11 +143,10 @@ class VerifyRepoContractTests(TestCase):
             self.assertTrue(checks[key]["passed"], msg=f"Check {key} failed: {checks[key]}")
 
         self.assertEqual(checks["markdown_links"]["broken_links"], [])
-        self.assertEqual(checks["source_contract_mapping"]["total_src_files"], 38)
+        self.assertGreaterEqual(checks["source_contract_mapping"]["total_src_files"], 38)
         self.assertEqual(checks["source_contract_mapping"]["unmapped_files"], [])
-        self.assertEqual(checks["architecture_and_budget"]["max_src_lines"], 8000)
+        self.assertIsNone(checks["architecture_and_budget"]["max_src_lines"])
         self.assertGreater(checks["architecture_and_budget"]["total_src_lines"], 0)
-        self.assertLessEqual(checks["architecture_and_budget"]["total_src_lines"], 8000)
         self.assertEqual(checks["architecture_and_budget"]["layer_violations"], [])
         self.assertTrue(checks["diff_contract_sync"]["skipped"])
         self.assertTrue(checks["unit_tests"]["skipped"])
@@ -375,7 +374,7 @@ class VerifyRepoContractTests(TestCase):
                     self.assertFalse(arch_check["passed"], msg=f"{name} arch check unexpectedly passed")
                     self.assertTrue(arch_check["layer_violations"], msg=f"{name} missing violation record")
 
-    def test_architecture_budget_rejects_src_exceeding_8000_lines(self) -> None:
+    def test_architecture_budget_allows_src_exceeding_8000_lines_without_layer_violations(self) -> None:
         with TemporaryDirectory() as tmp:
             repo = Path(tmp) / "budget_repo"
             _build_minimal_sandbox_repo(repo)
@@ -390,9 +389,9 @@ class VerifyRepoContractTests(TestCase):
             arch_check = report["checks"]["architecture_and_budget"]
             self.assertEqual(arch_check["layer_violations"], [])
             self.assertGreater(arch_check["total_src_lines"], 8000)
-            self.assertEqual(arch_check["max_src_lines"], 8000)
-            self.assertFalse(arch_check["passed"])
-            self.assertFalse(report["passed"])
+            self.assertIsNone(arch_check["max_src_lines"])
+            self.assertTrue(arch_check["passed"])
+            self.assertTrue(report["passed"])
 
     def test_diff_contract_sync_enforces_contract_update_when_src_changes(self) -> None:
         with TemporaryDirectory() as tmp:

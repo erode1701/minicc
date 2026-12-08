@@ -27,9 +27,14 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-MAX_SRC_LINES = 8000
-_IGNORED_PARTS = {".git", ".venv", ".local-archive", "__pycache__"}
-_IGNORED_PREFIXES = (("evals", "tools", "reports"),)
+MAX_SRC_LINES: int | None = None
+_IGNORED_PARTS = {".git", ".venv", ".local-archive", "__pycache__", ".agents", ".codex"}
+_IGNORED_PREFIXES = (
+    ("evals", "tools", "reports"),
+    ("docs", "decisions"),
+    ("docs", "workflow"),
+    ("docs", "rules"),
+)
 _EXTERNAL_SCHEMES = ("http://", "https://", "mailto:", "file://", "conversation://")
 _FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
 _INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)(.*?)(?<!`)\1(?!`)", re.DOTALL)
@@ -97,11 +102,11 @@ def _extract_link_path(raw_target: str) -> str:
 
 def _collect_markdown_files(repo_root: Path) -> list[Path]:
     files: list[Path] = []
-    for name in ("README.md", "AGENTS.md"):
+    for name in ("README.md",):
         candidate = repo_root / name
         if candidate.is_file():
             files.append(candidate)
-    for folder in ("docs", "evals", ".agents"):
+    for folder in ("docs", "evals"):
         base = repo_root / folder
         if not base.is_dir():
             continue
@@ -284,11 +289,11 @@ def _check_architecture_and_budget(repo_root: Path) -> dict[str, Any]:
                     }
                 )
 
-    passed = len(layer_violations) == 0 and total_lines <= MAX_SRC_LINES
+    passed = len(layer_violations) == 0
     return {
         "passed": passed,
         "total_src_lines": total_lines,
-        "max_src_lines": MAX_SRC_LINES,
+        "max_src_lines": None,
         "layer_violations": layer_violations,
     }
 

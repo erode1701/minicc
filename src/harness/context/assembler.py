@@ -245,7 +245,7 @@ class ContextAssembler:
             sections["task_state"] = task_text
             trace.sources.append({"kind": "task_state", "path": str(self.task_state.path), "updated_at": task.updated_at, "truncated": len(task_text) >= 6000})
 
-        if skills := self._skills(retrieval_query, trace):
+        if skills := self._skills(retrieval_query, trace, tools=tools):
             catalog = [{"name": s.name, "description": s.description, "tags": list(s.tags)} for s in skills]
             sections["skills"] = (
                 "## 相关 Skills 候选（只有摘要；应用前先调用 load_skill 读取完整指令）\n"
@@ -344,10 +344,19 @@ class ContextAssembler:
             })
         return [h.memory for h in hits]
 
-    def _skills(self, query: str, trace: ContextTrace) -> tuple[Skill, ...]:
+    def _skills(self, query: str, trace: ContextTrace, *, tools: tuple[BaseTool, ...] = ()) -> tuple[Skill, ...]:
         if self.skill_provider is None:
             return ()
-        candidates = self.skill_provider.select(query, agent_id=self.agent_id, limit=self.budget.max_skill_count)
+        available_tools = {t.name for t in tools} if tools else None
+        try:
+            candidates = self.skill_provider.select(
+                query,
+                agent_id=self.agent_id,
+                available_tools=available_tools,
+                limit=self.budget.max_skill_count,
+            )  # type: ignore[call-arg]
+        except TypeError:
+            candidates = self.skill_provider.select(query, agent_id=self.agent_id, limit=self.budget.max_skill_count)
         selected: list[Skill] = []
         details: list[dict] = []
         remaining = self.budget.max_skill_chars

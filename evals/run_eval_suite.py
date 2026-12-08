@@ -491,6 +491,23 @@ def _scenario_skills_and_mcp_stdio() -> tuple[str, dict[str, bool]]:
         load_tool = LoadSkillTool(registry)
         loaded_body = load_tool.execute({"name": "clean-helper"}, lambda: None)
 
+        # 2b) Skill Platform V2: dual-layer RBAC auth + SemVer upgrade & atomic rollback
+        registry.install_package(
+            "local/release-guard",
+            {"SKILL.md": "---\nname: release-guard\nversion: 1.0.0\ndescription: Guard production rollout.\n---\nROLLOUT_V1\n"},
+            allow_upgrade=True,
+        )
+        registry.install_package(
+            "local/release-guard",
+            {"SKILL.md": "---\nname: release-guard\nversion: 1.1.0\ndescription: Guard production rollout v2.\n---\nROLLOUT_V2\n"},
+            allow_upgrade=True,
+        )
+        registry.set_permissions("release-guard", allowed_roles=["sre"])
+        v2_blocked_select = registry.select("guard production rollout", user_role="guest")
+        v2_blocked_load = registry.load("release-guard", user_role="guest")
+        v2_rb = registry.rollback("release-guard")
+        v2_rolled_back = registry.load("release-guard", user_role="sre")
+
         # 3) Local stdio MCP server handshake + tools/list + tools/call
         server_script = Path(tmp) / "tiny_mcp_server.py"
         server_script.write_text(_TINY_MCP_SERVER, encoding="utf-8")
@@ -521,6 +538,13 @@ def _scenario_skills_and_mcp_stdio() -> tuple[str, dict[str, bool]]:
             "valid_skill_discovered_and_loaded": (
                 "clean-helper" in discovered_ids
                 and "Follow deterministic verification steps." in loaded_body
+            ),
+            "skill_v2_dual_layer_rbac_and_semver_rollback_ok": (
+                v2_blocked_select == ()
+                and v2_blocked_load is None
+                and v2_rb["active_version"] == "1.0.0"
+                and v2_rolled_back is not None
+                and "ROLLOUT_V1" in (v2_rolled_back.content or "")
             ),
             "mcp_stdio_handshake_and_discovery_ok": mcp_tool_name is not None,
             "mcp_stdio_tool_call_ok": "pong:hello" in mcp_output,

@@ -886,16 +886,71 @@ def _exec_skill_cmd(cmd_text: str, registry: SkillRegistry, skills: list, *, rea
     head = tokens[0].casefold()
     resolve = lambda tok: skills[int(tok) - 1].name if tok.isdigit() and 1 <= int(tok) <= len(skills) else tok
     if head in {"help", "?"}:
-        print("用法：/skill | /skill on|off|reload | /skill enable|disable|show|use <编号|名称> [任务]")
+        print(
+            "用法：/skill | /skill on|off|reload | /skill enable|disable|show|use <编号|名称> [任务] | "
+            "/skill import <路径> | /skill versions <名称> | /skill rollback <名称> [版本] | "
+            "/skill lock [verify] | /skill tag <名称> <t1,t2> | /skill perm <名称> [allowed_agents=...] [denied_agents=...] [allowed_roles=...]"
+        )
     elif head == "list":
         for i, s in enumerate(skills, 1):
-            print(f"  {i}. [{'✓ 启用' if s.enabled else '✗ 停用'}] {s.name}: {s.description}")
+            ver = f" v{s.version}" if s.version else ""
+            print(f"  {i}. [{'✓ 启用' if s.enabled else '✗ 停用'}] {s.name}{ver}: {s.description}")
     elif head in {"0", "on", "off"}:
         target = not registry.enabled if head == "0" else (head == "on")
         print(f"已{'启用' if target else '关闭'} Skills。" if registry.set_enabled(target) else "skills.enabled=false，无法开启。")
     elif head == "reload":
         registry.reload()
         print(f"已重新扫描 Skills：{len(registry.all_skills())} 个。")
+    elif head == "import" and len(tokens) >= 2:
+        raw_path = cmd_text.strip().split(maxsplit=1)[1].strip()
+        try:
+            imported = registry.import_local(raw_path)
+            print(f"已导入 Skill：{imported.name}（v{imported.version or '0.1.0'}，标签：{', '.join(imported.tags) or '无'}）。")
+        except (OSError, RuntimeError, ValueError) as error:
+            print(f"导入失败：{error}", file=sys.stderr)
+    elif head == "versions" and len(tokens) >= 2:
+        name = resolve(tokens[1])
+        versions = registry.list_versions(name)
+        if not versions:
+            print(f"未找到 Skill {name} 的版本快照。")
+        else:
+            for item in versions:
+                mark = " (stable)" if item.get("stable") else ""
+                print(f"  - {item['version']}{mark}  sha256={item.get('sha256', '')[:12]}  {item.get('installed_at', '')}")
+    elif head == "rollback" and len(tokens) >= 2:
+        name = resolve(tokens[1])
+        target_ver = tokens[2].strip() if len(tokens) >= 3 else None
+        try:
+            rb = registry.rollback(name, target_version=target_ver)
+            print(f"已回滚 Skill {name}：{rb.get('previous_version') or '-'} -> {rb['active_version']}。")
+        except (OSError, RuntimeError, ValueError) as error:
+            print(f"回滚失败：{error}", file=sys.stderr)
+    elif head == "lock":
+        sub = tokens[1].casefold() if len(tokens) >= 2 else "export"
+        if sub == "verify":
+            report = registry.verify_lock()
+            print(f"Lock 校验：{'✓ 通过' if report['passed'] else '✗ 失败'}（检查 {report['checked']} 项）")
+            for mismatch in report.get("mismatches", []):
+                print(f"  - {mismatch}")
+        else:
+            payload = registry.export_lock()
+            print(f"已导出 skills.lock.json（共 {len(payload.get('skills', {}))} 个 Skill）。")
+    elif head == "tag" and len(tokens) >= 3:
+        name = resolve(tokens[1])
+        tag_list = [t.strip() for t in tokens[2].split(",") if t.strip()]
+        print(f"已更新 {name} 标签：{', '.join(tag_list)}" if registry.set_meta_override(name, tags=tag_list) else f"未找到 Skill：{tokens[1]}")
+    elif head == "perm" and len(tokens) >= 3:
+        name = resolve(tokens[1])
+        kwargs: dict[str, list[str]] = {}
+        for part in tokens[2].split():
+            if "=" in part:
+                k, v = part.split("=", 1)
+                if k in {"allowed_agents", "denied_agents", "allowed_roles"}:
+                    kwargs[k] = [x.strip() for x in v.split(",") if x.strip()]
+        if not kwargs:
+            print("用法：/skill perm <名称> allowed_agents=a,b denied_agents=c allowed_roles=r1,r2", file=sys.stderr)
+        else:
+            print(f"已更新 {name} 权限配置。" if registry.set_permissions(name, **kwargs) else f"未找到 Skill：{tokens[1]}")
     elif head.isdigit():
         idx = int(head)
         if not 1 <= idx <= len(skills):

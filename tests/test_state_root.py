@@ -38,12 +38,8 @@ class StateAndArchitectureTests(TestCase):
         src_root = repo / "src"
         py_files = sorted(src_root.rglob("*.py"))
         total_lines = sum(len(path.read_text(encoding="utf-8").splitlines()) for path in py_files)
-        # Gate 1 approved raising src/ line budget from 6,020 to 8,000 after QA resilience hardening
-        self.assertLessEqual(
-            total_lines,
-            8000,
-            f"src/ has {total_lines} lines, exceeding the <= 8,000 line budget",
-        )
+        # Gate 1 (2026-12-08) removed the hard src/ line-count ceiling; keep observability & strict layer checks
+        self.assertGreater(total_lines, 0)
         for removed in (
             "harness/memory/tokenization.py",
             "harness/memory/retrieval.py",

@@ -65,7 +65,7 @@ def main() -> int:
         if args.chat_only:
             tools.register(WebSearchTool())
             tools.register(WebFetchTool())
-        for tool in (RememberMemoryTool(memory), SearchMemoryTool(memory), ForgetMemoryTool(memory), SearchSkillsTool(catalog), LoadSkillTool(skills), AskUserTool(), UpdatePlanTool(task_store)):
+        for tool in (RememberMemoryTool(memory), SearchMemoryTool(memory), ForgetMemoryTool(memory), SearchSkillsTool(catalog, skills), LoadSkillTool(skills, agent_id=agent_id), AskUserTool(), UpdatePlanTool(task_store)):
             tools.register(tool)
         if not args.chat_only:
             tools.register(InstallSkillTool(catalog, skills))
