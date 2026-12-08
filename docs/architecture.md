@@ -4,7 +4,7 @@
 
 ## 一、运行形态与五层单向架构
 
-MiniCC 采用本地五层单向架构（`app` -> `client` -> `runtime` -> `harness` -> `adapters`），共 **40 个核心 Python 源码模块**（由 AST 静态门禁保证零跨层违规与 100% 契约映射）：
+MiniCC 采用本地五层单向架构（`app` -> `client` -> `runtime` -> `harness` -> `adapters`），共 **41 个核心 Python 源码模块**（由 AST 静态门禁保证零跨层违规与 100% 契约映射）：
 
 ```mermaid
 flowchart TD
@@ -28,7 +28,7 @@ flowchart TD
 MiniCC/
 ├── README.md                        # 项目简介与文档入口
 ├── models.json                      # 模型别名、Context 预算、Profile 与 MCP Server 配置
-├── src/                             # 产品核心源码（5 层共 40 个 .py 文件）
+├── src/                             # 产品核心源码（5 层共 41 个 .py 文件）
 │   ├── app/
 │   │   └── chat.py                  # CLI 入口、参数解析与全栈组件依赖注入装配
 │   ├── client/
@@ -51,7 +51,7 @@ MiniCC/
 │       ├── models/litellm_model.py  # LiteLLM 模型补全适配与懒加载本地 FastEmbed 工厂
 │       ├── mcp/client.py            # 标准库 subprocess + JSON-RPC 2.0 over stdio MCP 客户端
 │       ├── sandbox/executor.py      # macOS sandbox-exec Seatbelt 策略生成与进程包装
-│       └── storage/json_file.py     # state_root (~/.minicc)、flock 排他锁与原子 JSON 读写底座
+│       └── storage/                 # json_file.py（state_root/flock/原子 JSON）与 trace_log.py（JSONL Trace 日志） (2 文件)
 ├── tests/                           # 单元测试与逆风边界回归套件（unittest）
 ├── evals/                           # 离线黄金评测套件、Skill V2 专项评测与 L1-L4 Tool 专项评测体系
 │   ├── README.md                    # 评测导航入口（离线六大黄金场景 + L1-L4 Tool + Skill V2 专项）
@@ -81,7 +81,7 @@ MiniCC/
 
 ## 四、仓库机械门禁与测试闭环
 
-每次核心改动均通过一键硬门禁 `scripts/verify_repo.py --check-diff` 自动校验：零死链、40/40 源码契约映射、五层 AST 跨层依赖零违规、Diff 契约同步、`evals` 规格引用有效、全量单测与 6 大离线黄金评测 100% 通过。
+每次核心改动均通过一键硬门禁 `scripts/verify_repo.py --check-diff` 自动校验：零死链、41/41 源码契约映射、五层 AST 跨层依赖零违规、Diff 契约同步、`evals` 规格引用有效、全量单测与 6 大离线黄金评测 100% 通过。
 
 ## 模块文档
 

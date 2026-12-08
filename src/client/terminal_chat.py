@@ -26,6 +26,7 @@ from src.adapters.storage.json_file import state_root
 from src.client.tui_selector import (
     MenuItem,
     MenuOutcome,
+    SLASH_COMMANDS,
     SlashCommandCompleter,
     TUI_STYLE,
     is_interactive_tty,
@@ -471,16 +472,22 @@ def run_terminal_chat(
     session.set_tool_result_observer(lambda call, res: _print_tool_result(call, res, color=color, display=tool_display))
 
     if terminal:
+        trace_target = session.trace_html_path or session.trace_path
+        trace_line = (
+            f"\n[dim]Trace 可视化：{session.trace_html_path}[/]"
+            if session.trace_html_path is not None
+            else (f"\n[dim]Trace 日志：{trace_target}[/]" if trace_target is not None else "")
+        )
         _console(color=color).print(Panel(
             f"[bold #38bdf8]MiniCC Agent Harness[/] · [#38bdf8]{_format_model_display(active_model, models)}[/] "
             f"· [#a78bfa]模式: {session.mode.upper()}[/] · [#94a3b8]{Path.cwd()}[/]\n"
-            "[dim]输入 / 弹出命令菜单 · Ctrl+O 展开/折叠工具详情 · Shift+Tab 切换审批模式[/]",
+            f"[dim]输入 / 弹出命令菜单 · Ctrl+O 展开/折叠工具详情 · Shift+Tab 切换审批模式[/]{trace_line}",
             border_style="#1e293b", box=box.ROUNDED, padding=(0, 2),
         ))
         if session.has_pending_checkpoint:
             _console(color=color).print("[bold #f59e0b]⚡ 检测到挂起轮次（checkpoint.json）。输入 /resume 继续处理，或 /cancel 放弃。[/]")
 
-    erasable = {"/memory", "/tools", "/tool", "/skill", "/mcp", "/model", "/mode", "/expand", "/hitl", "/context", "/task"}
+    erasable = {"/memory", "/tools", "/tool", "/skill", "/mcp", "/model", "/mode", "/expand", "/hitl", "/context", "/task", "/help"}
     try:
         while True:
             line = terminal_input.read() if terminal_input else input()
@@ -563,6 +570,8 @@ def run_terminal_chat(
                 _manage_task(line, Path.cwd(), read_input=read_fn)
             elif cmd == "/context":
                 _show_context_trace(read_input=read_fn)
+            elif cmd == "/help":
+                _show_info_lines("可用斜杠命令 (/help)", [f"{c:<10} {d}" for c, d in SLASH_COMMANDS], read_fn)
             elif cmd == "/new":
                 try:
                     session.new_chat()

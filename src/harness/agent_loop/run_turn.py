@@ -146,6 +146,20 @@ def _is_oscillation_loop(history: list[tuple[str, str]], candidate: tuple[str, s
     return False
 
 
+def _serialize_trace_messages(messages: list[Message]) -> list[dict[str, Any]]:
+    serialized: list[dict[str, Any]] = []
+    for msg in messages:
+        entry: dict[str, Any] = dict(msg)
+        calls = msg.get("tool_calls")
+        if calls:
+            entry["tool_calls"] = [
+                {"call_id": c.call_id, "name": c.name, "arguments": c.arguments}
+                for c in calls
+            ]
+        serialized.append(entry)
+    return serialized
+
+
 def run_turn(
     history: list[Message],
     turn: TurnRecord,
@@ -162,9 +176,18 @@ def run_turn(
     artifact_dir: Path | None = None,
     on_step_checkpoint: Callable[[TurnRecord], None] | None = None,
     on_text_delta: Callable[[str], None] | None = None,
+    on_trace_event: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> TurnDriver:
     deadline = monotonic() + limits.seconds
     turn.state = "running"
+
+    def emit_trace(event: str, **payload: Any) -> None:
+        if on_trace_event is None:
+            return
+        try:
+            on_trace_event(event, payload)
+        except Exception as trace_error:
+            logger.debug("Trace observer failed for %s: %s", event, trace_error)
 
     def emit_checkpoint() -> None:
         if on_step_checkpoint is not None:
@@ -180,15 +203,28 @@ def run_turn(
         nonlocal deadline
         started = monotonic()
         turn.state = "paused"
-        if isinstance(event, RetryRequest):
+        if isinstance(event, ApprovalRequest):
+            emit_trace("hitl_pause", kind="approval", detail=event.preview)
+        elif isinstance(event, ClarificationRequest):
+            emit_trace("hitl_pause", kind="clarification", detail=event.question)
+        else:
             turn.retry_count += 1
+            emit_trace("hitl_pause", kind="retry", detail=event.message)
         emit_checkpoint()
         decision = yield event
         turn.state = "running"
         deadline += monotonic() - started
         return decision
 
-    executor = ToolExecutor(on_tool_start, artifact_dir=artifact_dir)
+    tool_started_at: dict[str, float] = {}
+
+    def _handle_tool_start(call: ToolCall, args: dict) -> None:
+        tool_started_at[call.call_id] = monotonic()
+        emit_trace("tool_start", call_id=call.call_id, name=call.name, arguments=args)
+        if on_tool_start is not None:
+            on_tool_start(call, args)
+
+    executor = ToolExecutor(_handle_tool_start, artifact_dir=artifact_dir)
     invalid_arg_counts: dict[str, int] = {}
     tripped_tools: set[str] = set()
     available_tools = lambda: (
@@ -250,6 +286,17 @@ def run_turn(
             recent_calls.append(key)
             if len(recent_calls) > 12:
                 del recent_calls[:-12]
+        started_ts = tool_started_at.pop(call.call_id, None)
+        tool_latency_ms = round((monotonic() - started_ts) * 1000, 2) if started_ts is not None else 0.0
+        emit_trace(
+            "tool_result",
+            call_id=call.call_id,
+            name=call.name,
+            ok=outcome.error_code is None,
+            error_code=outcome.error_code,
+            output=outcome.content,
+            latency_ms=tool_latency_ms,
+        )
         if on_tool_result is not None:
             try:
                 on_tool_result(call, outcome)
@@ -419,11 +466,49 @@ def run_turn(
         if assemble_context is not None:
             messages, trace = assemble_context(messages, offered)
             turn.context_traces.append(trace)
+        req_started = monotonic()
         try:
             checkpoint()
             turn.model_requests += 1
+            emit_trace(
+                "llm_request",
+                request_index=turn.model_requests,
+                step=turn.current_step + 1,
+                messages=_serialize_trace_messages(messages),
+                tools=[t.name for t in offered],
+                tool_schemas=[
+                    {"name": t.name, "description": t.description, "parameters": t.parameters}
+                    for t in offered
+                ],
+            )
+            req_started = monotonic()
             reply = invoke_complete(complete, messages, offered, min(60, max(0.001, deadline - monotonic())), on_text_delta)
+            req_latency_ms = round((monotonic() - req_started) * 1000, 2)
             turn.current_step += 1
+            usage_payload = (
+                {
+                    "model": reply.usage.model,
+                    "input_tokens": reply.usage.input_tokens,
+                    "output_tokens": reply.usage.output_tokens,
+                    "cached_input_tokens": reply.usage.cached_input_tokens,
+                    "tool_schema_bytes": reply.usage.tool_schema_bytes,
+                    "cost_usd": reply.usage.cost_usd,
+                }
+                if reply.usage is not None
+                else None
+            )
+            emit_trace(
+                "llm_response",
+                request_index=turn.model_requests,
+                step=turn.current_step,
+                latency_ms=req_latency_ms,
+                content=reply.content,
+                tool_calls=[
+                    {"call_id": c.call_id, "name": c.name, "arguments": c.arguments}
+                    for c in reply.calls
+                ],
+                usage=usage_payload,
+            )
             if reply.usage is not None:
                 turn.usage.append(reply.usage)
                 if trace:
@@ -446,6 +531,13 @@ def run_turn(
                 rec(trace)
             return _stop_message("timeout")
         except ModelRequestError as error:
+            emit_trace(
+                "llm_error",
+                request_index=turn.model_requests,
+                step=turn.current_step + 1,
+                latency_ms=round((monotonic() - req_started) * 1000, 2),
+                error=str(error),
+            )
             if callable(rec := trace.pop("_record", None)):
                 rec(trace)
             if final_only:

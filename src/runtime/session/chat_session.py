@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 import logging
 from pathlib import Path
 from threading import Lock
+from time import monotonic
+from typing import Any
 from uuid import uuid4
 
 from src.adapters.storage.json_file import (
@@ -18,6 +21,7 @@ from src.adapters.storage.json_file import (
     read_verified_snapshot,
     write_verified_snapshot,
 )
+from src.adapters.storage.trace_log import SessionTraceLogger
 from src.harness.agent_loop.run_turn import (
     ApprovalRequest,
     ClarificationRequest,
@@ -49,6 +53,7 @@ class _ActiveTurn:
     pending_resume: bool = False
     goal_stall_count: int = 0
     prev_completed_count: int | None = None
+    started_at: float = field(default_factory=monotonic)
 
 
 class ChatSession:
@@ -66,6 +71,8 @@ class ChatSession:
         max_goal_rounds: int = 8,
         artifact_dir: Path | None = None,
         on_text_delta: Callable[[str], None] | None = None,
+        trace_dir: Path | None = None,
+        trace_logger: SessionTraceLogger | None = None,
     ) -> None:
         if mode not in SESSION_MODES:
             raise ValueError(f"运行模式必须是 {', '.join(sorted(SESSION_MODES))}。")
@@ -79,6 +86,17 @@ class ChatSession:
         self._approval_policy: Callable[[], str] | None = None
         self._max_goal_rounds = max(1, max_goal_rounds)
         self._session_id, self._history, loaded_mode = self._load_history(history_path)
+        self._trace_dir = Path(trace_dir) if trace_dir is not None else None
+        if trace_logger is not None:
+            self._trace_logger: SessionTraceLogger | None = trace_logger
+        elif self._trace_dir is not None or self._history_path is not None:
+            target_trace_dir = self._trace_dir if self._trace_dir is not None else self._history_path.parent / "traces"  # type: ignore[union-attr]
+            self._trace_logger = SessionTraceLogger(
+                target_trace_dir / _trace_filename(self._session_id),
+                session_id=self._session_id,
+            )
+        else:
+            self._trace_logger = None
         self._lease = (
             FileLease(self._lease_path, owner_id=f"{self._session_id}-{uuid4().hex[:8]}")
             if self._lease_path is not None
@@ -97,6 +115,18 @@ class ChatSession:
     @property
     def session_id(self) -> str:
         return self._session_id
+
+    @property
+    def trace_path(self) -> Path | None:
+        return self._trace_logger.trace_path if self._trace_logger is not None else None
+
+    @property
+    def trace_html_path(self) -> Path | None:
+        return self._trace_logger.html_path if self._trace_logger is not None else None
+
+    @property
+    def trace_logger(self) -> SessionTraceLogger | None:
+        return self._trace_logger
 
     @property
     def registry(self) -> ToolRegistry | None:
@@ -163,6 +193,12 @@ class ChatSession:
             cb = on_text_delta if on_text_delta is not None else self._on_text_delta
             return invoke_complete(self._complete, msgs, tools, timeout, cb)
 
+        def _on_trace(event: str, payload: dict[str, Any]) -> None:
+            if self._trace_logger is not None:
+                self._trace_logger.log(event, turn_id=record.turn_id, **payload)
+                if event == "hitl_pause":
+                    self._trace_logger.write_html_report()
+
         return run_turn(
             [{**m, "_source_turn_id": r.turn_id} for r in self._history for m in r.messages],
             record,
@@ -179,6 +215,7 @@ class ChatSession:
             artifact_dir=self._artifact_dir,
             on_step_checkpoint=self._handle_step_checkpoint,
             on_text_delta=self._on_text_delta,
+            on_trace_event=_on_trace if self._trace_logger is not None else None,
         )
 
     def _handle_step_checkpoint(self, record: TurnRecord) -> None:
@@ -285,6 +322,12 @@ class ChatSession:
                 self._context.archive_task_state(previous_id)
             self._clear_checkpoint()
             self._session_id, self._history = uuid4().hex, []
+            if self._trace_dir is not None or self._history_path is not None:
+                target_trace_dir = self._trace_dir if self._trace_dir is not None else self._history_path.parent / "traces"  # type: ignore[union-attr]
+                self._trace_logger = SessionTraceLogger(
+                    target_trace_dir / _trace_filename(self._session_id),
+                    session_id=self._session_id,
+                )
             self._save_history()
             return self._session_id
 
@@ -297,6 +340,13 @@ class ChatSession:
         prev_completed_count: int | None = None,
     ) -> str | TurnPause:
         record = TurnRecord(messages=[{"role": "user", "content": content}])
+        if self._trace_logger is not None:
+            self._trace_logger.log(
+                "turn_start",
+                turn_id=record.turn_id,
+                mode=self._mode,
+                user_input=content,
+            )
         if (mem_tool := (self._registry.get("memory_remember") if self._registry else None)) and hasattr(mem_tool, "set_source_ref"):
             mem_tool.set_source_ref(self._session_id, record.turn_id, content)
         token = CancellationToken()
@@ -322,6 +372,21 @@ class ChatSession:
             return turn.waiting
         except StopIteration as done:
             reply = done.value
+            if self._trace_logger is not None:
+                total_in = sum(u.input_tokens or 0 for u in turn.record.usage)
+                total_out = sum(u.output_tokens or 0 for u in turn.record.usage)
+                self._trace_logger.log(
+                    "turn_end",
+                    turn_id=turn.record.turn_id,
+                    state=turn.record.state,
+                    reply=reply,
+                    reply_preview=reply[:200] if isinstance(reply, str) else "",
+                    model_requests=turn.record.model_requests,
+                    total_input_tokens=total_in,
+                    total_output_tokens=total_out,
+                    duration_ms=round((monotonic() - turn.started_at) * 1000, 2),
+                )
+                self._trace_logger.write_html_report()
             turn.record.messages.append({"role": "assistant", "content": reply})
             self._history.append(turn.record)
             self._save_history()
@@ -534,6 +599,11 @@ def _format_replan_exhausted(reply: str, state) -> str:
         "请人工介入排查阻塞项后继续。",
     ]
     return "\n".join(lines)
+
+
+def _trace_filename(session_id: str) -> str:
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    return f"{stamp}_{session_id[:8]}.jsonl"
 
 
 def _serialize_messages(messages: list[Message]) -> list[dict]:

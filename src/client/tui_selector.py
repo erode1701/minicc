@@ -56,6 +56,7 @@ SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/hitl", "切换工具审批权限模式（default | auto）"),
     ("/resume", "从上次未完成的断点（checkpoint.json）恢复执行"),
     ("/context", "查看最近一次模型请求的 Context 装配来源与 Token 用量"),
+    ("/help", "查看所有可用斜杠命令说明"),
     ("/new", "归档当前对话并开始新聊天"),
     ("/retry", "从当前位置重试失败的模型请求"),
     ("/cancel", "中止当前正在进行的轮次"),
