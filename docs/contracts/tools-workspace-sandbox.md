@@ -1,6 +1,6 @@
 # 工具系统、工作区边界、OS 沙箱与 MCP 契约
 
-关联决策：[Tool 模块设计与评审处置](../decisions/implemented/architecture/2026-11-22-tool-module-decisions.md) · [核心 Harness 统一重构记录](../decisions/implemented/architecture/2026-11-24-core-harness-refactor.md) · 专项评测：[仓库门禁与评测契约](repo-verification-evals.md)
+系统架构：[架构与拓扑](../architecture.md) · 专项评测：[仓库门禁与评测契约](repo-verification-evals.md) · 总索引：[契约目录](README.md)
 
 ## 一、行为规格与安全边界（Spec）
 

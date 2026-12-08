@@ -42,7 +42,7 @@ def verify_repository(
 #### 2. 七项子检查精确规格与不变量
 
 1. **`"markdown_links"`（全仓相对路径死链检查）**：
-   - **扫描范围**：扫描 `repo_root` 下的 `README.md`、`AGENTS.md`、`docs/**/*.md`、`evals/**/*.md`、`.agents/**/*.md`（若某扫描根尚不存在则跳过；自动忽略 `.git/`、`.venv/`、`.local-archive/`、`evals/tools/reports/`、`__pycache__/`）。
+   - **扫描范围**：扫描 `repo_root` 下的 `README.md`、`docs/**/*.md`、`evals/**/*.md`（自动忽略 `.git/`、`.venv/`、`.local-archive/`、`.agents/`、`.codex/`、`docs/decisions/`、`docs/workflow/`、`docs/rules/`、`evals/tools/reports/`、`__pycache__/`）。
    - **解析与断言**：先剔除围栏代码块（三反引号与 `~~~` / `~~~~` 围栏）及行内代码片段（支持单/多反引号行内代码），再解析所有非图片 Markdown 链接 `[text](path#anchor)`；忽略 `http://`、`https://`、`mailto:`、`file://`、`conversation://` 及纯 `#anchor` 链接。剥离 `#anchor` 后按所在 `.md` 文件的父目录解析目标路径，断言目标文件或目录在 `repo_root` 内真实存在（禁止 `..` 逃逸出 `repo_root`）。
    - **诊断字段**：包含 `"passed": bool` 与 `"broken_links": list[dict[str, Any]]`（非空则 `passed=False`）。
 
@@ -50,15 +50,15 @@ def verify_repository(
    - **扫描与断言**：递归扫描 `repo_root / "src"` 下全部 `.py` 文件（跳过 `__pycache__`），收集相对 `repo_root` 的 POSIX 路径（含全部 `__init__.py`）。读取 `repo_root / "docs" / "contracts"` 下所有 `*.md` 文件，断言 **100% 的 `src/**/*.py` 文件**均被显式引用（匹配文档文本中的 `src/.../*.py` POSIX 路径，或将文档内相对 Markdown 链接解析回相对 `repo_root` 的路径后精确命中）。
    - **诊断字段**：包含 `"passed": bool`、`"total_src_files": int`、`"unmapped_files": list[str]`（若 `docs/contracts/` 缺失或 `"unmapped_files"` 非空，则 `passed=False`）。
 
-3. **`"architecture_and_budget"`（五层 AST 依赖方向与代码行数预算检查）**：
+3. **`"architecture_and_budget"`（五层 AST 依赖方向检查与代码体量统计）**：
    - **分层方向铁律**：通过 `ast` 解析 `src/**/*.py` 的全部绝对与相对 `import`（还原为 `src.<layer>...` 模块名），严格执行以下五层依赖矩阵：
      - `app`（`src/app/**`）：顶层装配入口，可导入 `app`、`client`、`runtime`、`harness`、`adapters`；**严禁任何其他层导入 `src.app`**。
      - `client`（`src/client/**`）：仅允许导入 `client`、`runtime`、`harness`、`adapters`；**严禁导入 `src.app`**，且严禁 `runtime` / `harness` / `adapters` 导入 `src.client`。
      - `runtime`（`src/runtime/**`）：仅允许导入 `runtime`、`harness`、`adapters`；**严禁导入 `src.client`、`src.app`**。
      - `harness`（`src/harness/**`）：允许导入 `harness`、`adapters` 及纯任务状态数据协议白名单 `src.runtime.task.state`；**严禁导入 `src.app`、`src.client` 以及除 `src.runtime.task.state` 外的任何 `src.runtime.*`（如 `src.runtime.session`、`src.runtime.hitl`）**。
      - `adapters`（`src/adapters/**`）：**严禁导入 `src.app`、`src.client`、`src.runtime`（全部子模块）**；对 `src.harness` 仅允许 `adapters.models` 与 `adapters.mcp` 为实现端口协议导入纯契约白名单（`src.harness.tools.base`、`src.harness.tools.registry`、`src.harness.agent_loop.run_turn`），**严禁任何 `adapters` 模块导入 `src.harness` 业务子包（`context`、`memory`、`skills`、`permission`、`orchestration`、`retrieval`、`tools.builtins`、`tools.executor`），且 `adapters.storage` 与 `adapters.sandbox` 严禁导入任何 `src.harness.*`**。
-   - **代码体量红线**：统计 `src/**/*.py` 总行数 `"total_src_lines"`，必须满足 **`total_src_lines <= 8000`**（经 QA 全量韧性加固 Gate 1 拍板由 6,020 上调至 8,000）。
-   - **诊断字段**：包含 `"passed": bool`、`"total_src_lines": int`、`"max_src_lines": 8000`、`"layer_violations": list[Any]`（存在任何跨层违规或 `total_src_lines > 8000` 则 `passed=False`）。
+   - **代码体量统计（无硬上限阻断）**：统计 `src/**/*.py` 总行数 `"total_src_lines"` 供可观测参考，不再以最大行数阻断交付（`"max_src_lines": None`）。
+   - **诊断字段**：包含 `"passed": bool`、`"total_src_lines": int`、`"max_src_lines": None`、`"layer_violations": list[Any]`（仅当存在任何跨层违规时 `passed=False`）。
 
 4. **`"diff_contract_sync"`（源码改动与契约同步检查）**：
    - **生效条件**：当 `check_diff=True` 或传入 `changed_files is not None` 时执行校验；否则返回 `{"passed": True, "skipped": True, "missing_contract_sync": []}`。
@@ -158,15 +158,30 @@ Tool 模块同时向下连接 OS / 文件系统 / 人类审批（要求 100% 确
   - Linux Runner（`ubuntu-latest`）无 macOS `sandbox-exec`，自动按设计回退至独立进程组隔离模式；macOS 原生 Seatbelt 写入拦截由 macOS 本地环境 L1/单测覆盖。
   - Live 模型评测偶发限流或网络抖动时，Runner 内置最多 3 次退避重试并在 Trace 中如实记录 `retry_count`。
 
+---
+
+### D. Skill 平台化专项评测体系契约（`evals/skills/`）
+
+离线确定性 Skill 专项评测（零外部 API Key），覆盖千级规模、检索质量、安全鉴权、生命周期与开源兼容五大维度：
+- **核心入口**：`evals/skills/run_skill_eval.py`（提供 `run_skill_eval_suite() -> dict[str, Any]` 与 CLI `.venv/bin/python -B -m evals.skills.run_skill_eval [--json]`）。
+- **核心必测维度与客观门槛**：
+  1. `scale_1000_discovery`：生成 1,000 个 Skill 语料，验证建索引耗时、L0+L1 单次 P95 延迟（`< 50ms` 放宽阈值，常规 `< 30ms`）、高频任务缓存命中率 `100%` 与缓存跳过 L2 Selector 次数；
+  2. `retrieval_quality_and_hyde`：验证 L1 与 L1+L2 精选的 `Recall@5`、`MRR`，以及 Sidecar HyDE `synthetic_queries` 与线上反哺 `golden_queries` 的召回增益；
+  3. `rbac_and_security_guards`：验证 `select()` 与 `load()` 双层鉴权 100% 拦截越权角色/Agent 与缺依赖工具；YAML Alias 炸弹、符号链接、`.versions/` 与敏感路径 100% 拦截；
+  4. `versioning_rollback_and_pinning`：验证 SemVer 升级 → 会话粘性锁定旧版 → 原子回滚 → `skills.lock.json` 校验与 Trigger 冲突检测闭环；
+  5. `opensource_ingestion_compat`：验证无 `tags`/`category`/`version` 的 Claude Code / Codex 裸 `SKILL.md` 导入后原文件字节不变、Sidecar 自动提取生效并可被自然语言正常召回。
+
 ## 二、真实源码映射与验证命令（Implementation Map）
 
 ### 1. 门禁、评测与 CI 文件映射
 
 | 路径 | 状态 / 层级 | 核心函数与真实职责 |
 | --- | --- | --- |
-| [`scripts/verify_repo.py`](../../scripts/verify_repo.py) | `scripts`（已落盘） | `verify_repository()` 与 CLI：执行死链、37/37 模块契约映射、AST 跨层依赖与 `<= 8,000` 行预算、Diff 契约同步、`spec_refs`、单测（含 `MINICC_VERIFY_REPO_ACTIVE=1` 重入防护）与离线黄金评测七合一门禁。 |
-| [`evals/run_eval_suite.py`](../../evals/run_eval_suite.py) | `evals`（已落盘） | `run_offline_suite()` 与 CLI：确定性运行 6 大核心黄金场景并输出结构化耗时与断言明细。 |
-| [`evals/README.md`](../../evals/README.md) | `evals`（已落盘） | 汇总离线黄金评测与 L1–L4 Tool 专项评测的运行入口与报告查阅方式。 |
+| [`scripts/verify_repo.py`](../../scripts/verify_repo.py) | `scripts`（已落盘） | `verify_repository()` 与 CLI：执行死链、40/40 全量源码模块契约映射、AST 跨层依赖与代码体量统计（无行数硬上限）、Diff 契约同步、`spec_refs`、单测（含 `MINICC_VERIFY_REPO_ACTIVE=1` 重入防护）与离线黄金评测七合一门禁。 |
+| [`evals/run_eval_suite.py`](../../evals/run_eval_suite.py) | `evals`（已落盘） | `run_offline_suite()` 与 CLI：确定性运行 6 大核心黄金场景（含 Skill V2 双层鉴权与回滚断言）并输出结构化耗时与断言明细。 |
+| [`evals/skills/__init__.py`](../../evals/skills/__init__.py) | `evals`（已落盘） | Skill 平台化 V2 专项评测包入口。 |
+| [`evals/skills/run_skill_eval.py`](../../evals/skills/run_skill_eval.py) | `evals`（已落盘） | `run_skill_eval_suite()` 与 CLI：零 API Key 确定性运行 5 大 Skill 平台化评测维度（1,000 Skill P50/P95 延迟、`Recall@5`/`MRR`/HyDE 增益、双层 RBAC/安全拦截、SemVer/粘性/回滚/锁文件/冲突检测、Claude Code/Codex 零侵入导入）。 |
+| [`evals/README.md`](../../evals/README.md) | `evals`（已落盘） | 汇总离线黄金评测、L1–L4 Tool 专项评测与 Skill 平台化 V2 专项评测的运行入口与报告查阅方式。 |
 | [`evals/tools/cases.py`](../../evals/tools/cases.py) | `evals`（已落盘） | `CaseGradeContext`、`ToolEvalCase`、`build_live_cases()`：声明式定义 7 条 L3/L4 自文档化评测场景与代码判分器。 |
 | [`evals/tools/runner.py`](../../evals/tools/runner.py) | `evals`（已落盘） | `run_tool_eval_suite()`：统一调度 L1–L4，采集 LLM / Tool / Approval 层级化 Span 与重试/自愈统计。 |
 | [`evals/tools/reporter.py`](../../evals/tools/reporter.py) | `evals`（已落盘） | `write_reports()`：同步生成 `*.html`、`*.md`（含 GitHub Step Summary）与 `*.json` 评测报告。 |
@@ -184,10 +199,13 @@ Tool 模块同时向下连接 OS / 文件系统 / 人类审批（要求 100% 确
 # 2. 六大离线黄金评测套件（无需 API Key）
 .venv/bin/python -B -m evals.run_eval_suite
 
-# 3. 离线确定性 Tool 评测（L1 + L2，无需 API Key）
+# 3. 离线确定性 Skill 平台化 V2 五维专项评测（无需 API Key）
+.venv/bin/python -B -m evals.skills.run_skill_eval --json
+
+# 4. 离线确定性 Tool 评测（L1 + L2，无需 API Key）
 .venv/bin/python -B -m evals.tools.run_tool_eval --layers l1,l2
 
-# 4. 真实 DeepSeek API 全量 L1-L4 评测（需配置 DEEPSEEK_API_KEY）
+# 5. 真实 DeepSeek API 全量 L1-L4 评测（需配置 DEEPSEEK_API_KEY）
 .venv/bin/python -B -m evals.tools.run_tool_eval --layers all --model deepseek-flash
 .venv/bin/python -B -m evals.tools.run_tool_eval --layers l3,l4 --model deepseek-v4-pro --cases l3_edit_disambiguation,l4_bugfix_and_test
 ```

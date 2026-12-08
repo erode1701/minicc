@@ -1,6 +1,6 @@
 # 长期记忆（Memory）、上下文装配（Context）与混合检索契约
 
-关联决策：[Memory 与 Context 首版存储决策](../decisions/implemented/architecture/2026-11-22-memory-context-storage.md) · [核心 Harness 统一重构记录](../decisions/implemented/architecture/2026-11-24-core-harness-refactor.md) · 总索引：[契约目录](README.md)
+系统架构：[架构与拓扑](../architecture.md) · 总索引：[契约目录](README.md)
 
 ## 一、行为规格与安全边界（Spec）
 
