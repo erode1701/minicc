@@ -20,14 +20,14 @@ flowchart TD
     HARNESS --> ADAPTERS
 ```
 
-- **数据与控制流**：`app/chat.py` 读取 [`models.json`](../models.json) 并完成全栈依赖注入；`client` 接收终端输入与斜杠命令，驱动 `runtime/session/chat_session.py`；`ChatSession` 维护运行模式（`normal` / `plan` / `goal`）与跨进程断点（`checkpoint.json`），调用 `harness/agent_loop/run_turn.py` 生成器状态机；每次模型请求前由 `ContextAssembler` 按预算组装 `MINICC.md`、`TaskState`、Skill 摘要、Memory 与压缩历史，经 `adapters/models/litellm_model.py` 请求模型；工具调用统一经 `ToolExecutor`、`Workspace`、`sandbox/executor.py` 与 `mcp/client.py` 受控执行。
+- **数据与控制流**：`app/chat.py` 读取本地 `models.json`（模板见 [`models.example.json`](../models.example.json)）并完成全栈依赖注入；`client` 接收终端输入与斜杠命令，驱动 `runtime/session/chat_session.py`；`ChatSession` 维护运行模式（`normal` / `plan` / `goal`）与跨进程断点（`checkpoint.json`），调用 `harness/agent_loop/run_turn.py` 生成器状态机；每次模型请求前由 `ContextAssembler` 按预算组装 `MINICC.md`、`TaskState`、Skill 摘要、Memory 与压缩历史，经 `adapters/models/litellm_model.py` 请求模型；工具调用统一经 `ToolExecutor`、`Workspace`、`sandbox/executor.py` 与 `mcp/client.py` 受控执行。
 
 ## 二、真实代码目录拓扑（100% 对齐当前仓库）
 
 ```text
 MiniCC/
 ├── README.md                        # 项目简介与文档入口
-├── models.json                      # 模型别名、Context 预算、Profile 与 MCP Server 配置
+├── models.example.json              # 模型别名、Context 预算、Profile 与 MCP Server 配置模板（本地复制为 models.json）
 ├── src/                             # 产品核心源码（5 层共 41 个 .py 文件）
 │   ├── app/
 │   │   └── chat.py                  # CLI 入口、参数解析与全栈组件依赖注入装配

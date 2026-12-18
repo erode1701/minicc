@@ -15,6 +15,7 @@ env/
 .DS_Store
 .codex/
 AGENTS.md
+models.json
 docs/decisions/
 docs/workflow/
 docs/rules/

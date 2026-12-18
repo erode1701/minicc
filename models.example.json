@@ -1,0 +1,48 @@
+{
+  "default": "deepseek-chat",
+  "memory_embeddings": {
+    "local_files_only": true
+  },
+  "context_budget": {
+    "context_window_tokens": 32768,
+    "output_tokens": 4096,
+    "reserve_tokens": 1024,
+    "compression_threshold": 0.8,
+    "compression_target": 0.55,
+    "min_recent_turns": 2,
+    "summary_max_chars": 6000,
+    "tool_result_max_chars": 4000,
+    "max_skill_count": 5,
+    "max_skill_chars": 8000
+  },
+  "models": {
+    "deepseek-chat": {
+      "model": "deepseek/deepseek-chat",
+      "provider_label": "DeepSeek",
+      "api_key_env": "DEEPSEEK_API_KEY",
+      "api_base_env": "DEEPSEEK_BASE_URL"
+    },
+    "glm": {
+      "model": "bigmodel/glm-4-plus",
+      "provider_label": "智谱 GLM",
+      "api_key_env": "GLM_API_KEY",
+      "api_base_env": "GLM_BASE_URL"
+    },
+    "bailian": {
+      "model": "dashscope/qwen-plus",
+      "provider_label": "阿里云百炼",
+      "api_key_env": "BAILIAN_API_KEY",
+      "api_base_env": "BAILIAN_OPENAI_BASE_URL"
+    },
+    "openai": {
+      "model": "openai/gpt-4.1-mini",
+      "provider_label": "OpenAI",
+      "api_key_env": "OPENAI_API_KEY"
+    },
+    "claude": {
+      "model": "anthropic/claude-sonnet-4-20250514",
+      "provider_label": "Anthropic",
+      "api_key_env": "ANTHROPIC_API_KEY"
+    }
+  }
+}

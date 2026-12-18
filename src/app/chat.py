@@ -42,6 +42,7 @@ def _resolve_models_config() -> Path:
     candidates = (
         Path(__file__).resolve().parents[2] / "models.json",
         Path.home() / ".minicc" / "models.json",
+        Path(__file__).resolve().parents[2] / "models.example.json",
         Path(__file__).resolve().parent / "models.default.json",
     )
     for candidate in candidates:

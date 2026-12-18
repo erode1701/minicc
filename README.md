@@ -8,7 +8,8 @@ MiniCC 是一个基于 Python 五层单向架构（`app -> client -> runtime -> 
 # 1. 安装依赖（建议使用项目虚拟环境 .venv）
 .venv/bin/pip install -r requirements.txt
 
-# 2. 配置模型 API Key（默认模型与 MCP 配置见 models.json）
+# 2. 复制模型配置模板并设置 API Key（本地 models.json 不纳入 Git）
+cp models.example.json models.json
 export DEEPSEEK_API_KEY="your-api-key"
 
 # 3. 启动终端多轮对话
@@ -41,4 +42,4 @@ minicc-harness/
 - [文档分层与写作标准](docs/AGENTS.md)
 - [工程规范（编码 / Review 防线 / Git）](docs/rules/README.md)
 - [架构决策记录（Agent Notes）](.agents/notes/README.md)
-- [模型与 MCP 配置](models.json) · [Python 依赖](requirements.txt)
+- [模型与 MCP 配置模板](models.example.json) · [Python 依赖](requirements.txt)

@@ -27,4 +27,4 @@ minicc = "src.app.chat:main"
 packages = ["src"]
 
 [tool.hatch.build.targets.wheel.force-include]
-"models.json" = "src/app/models.default.json"
+"models.example.json" = "src/app/models.default.json"
