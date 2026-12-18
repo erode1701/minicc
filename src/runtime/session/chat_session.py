@@ -150,8 +150,8 @@ class ChatSession:
 
     def set_model(self, complete: Complete) -> None:
         with self._turn_lock:
-            if self._active is not None:
-                raise RuntimeError("请先完成当前轮次，或用 /cancel 结束本轮。")
+            if self._active is not None and not self.has_pending_checkpoint:
+                raise RuntimeError("当前轮次正在执行中，请等待完成或暂停后再切换模型。")
             self._complete = complete
 
     def get_model(self) -> Complete:
@@ -243,6 +243,14 @@ class ChatSession:
         token.cancel()
         return True
 
+    def _is_clean_retry_pause(self) -> bool:
+        """True when paused on a retryable model error with zero side effects (no tool calls or replies)."""
+        return (
+            self._active is not None
+            and isinstance(self._active.waiting, RetryRequest)
+            and len(self._active.record.messages) <= 1
+        )
+
     def send(self, content: str) -> str | TurnPause:
         if not content.strip():
             raise ValueError("请输入消息。")
@@ -250,7 +258,11 @@ class ChatSession:
             raise RuntimeError("请等当前回复结束。")
         try:
             if self._active is not None:
-                raise RuntimeError("本轮尚未完成，请继续处理（/resume、/retry 或回答待决问题）或输入 /cancel。")
+                if self._is_clean_retry_pause():
+                    self._active.driver.close()
+                    self._settle_partial(self._active)
+                else:
+                    raise RuntimeError("本轮尚未完成，请继续处理（/resume、/retry 或回答待决问题）或输入 /cancel。")
             return self._start_turn(content, goal_remaining_rounds=self._max_goal_rounds - 1 if self._mode == "goal" else 0)
         finally:
             self._turn_lock.release()
@@ -312,7 +324,11 @@ class ChatSession:
     def new_chat(self) -> str:
         with self._turn_lock:
             if self._active is not None:
-                raise RuntimeError("请先结束当前轮次，再开始新聊天。")
+                if self._is_clean_retry_pause():
+                    self._active.driver.close()
+                    self._settle_partial(self._active)
+                else:
+                    raise RuntimeError("请先结束当前轮次，再开始新聊天。")
             previous_id = self._session_id
             if self._history_path is not None and self._history_path.exists():
                 archive = self._history_path.parent / "sessions" / f"session-{previous_id}.json"

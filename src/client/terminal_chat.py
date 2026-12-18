@@ -22,6 +22,7 @@ from rich.syntax import Syntax
 from rich.text import Text
 
 from src.adapters.mcp.client import McpManager
+from src.adapters.models.litellm_model import warmup_litellm
 from src.adapters.storage.json_file import state_root
 from src.client.tui_selector import (
     MenuItem,
@@ -440,7 +441,7 @@ def show_result(
     if isinstance(result, RetryRequest):
         if stream_printer is not None:
             stream_printer.flush_line()
-        msg = f"{result.message}\n输入 /retry 从当前位置重试，或 /cancel 结束本轮。"
+        msg = f"{result.message}\n输入 /retry 重试、/model 切换模型后重试，或 /cancel 结束本轮。"
         if rich:
             _console(file=sys.stderr).print(Panel(Text(msg), title="[bold #f59e0b]⏸ 本轮暂停[/]", border_style="#f59e0b", box=box.ROUNDED))
         else:
@@ -472,6 +473,7 @@ def run_terminal_chat(
     session.set_tool_result_observer(lambda call, res: _print_tool_result(call, res, color=color, display=tool_display))
 
     if terminal:
+        warmup_litellm()
         trace_target = session.trace_html_path or session.trace_path
         trace_line = (
             f"\n[dim]Trace 可视化：{session.trace_html_path}[/]"
@@ -510,11 +512,12 @@ def run_terminal_chat(
                         print(f"切换失败。{error}", file=sys.stderr)
                     else:
                         active_model = alias
+                        suffix = "（输入 /retry 用新模型继续本轮）" if session.has_pending_checkpoint else ""
                         if terminal_input:
                             terminal_input.active_model = alias
-                            terminal_input.transient_notice = f"已切换到 {_format_model_display(alias, models)}"
+                            terminal_input.transient_notice = f"已切换到 {_format_model_display(alias, models)}{suffix}"
                         else:
-                            print(f"已切换到 {models.get(alias, alias)} [{alias}]。", flush=True)
+                            print(f"已切换到 {models.get(alias, alias)} [{alias}]。{suffix}", flush=True)
             elif cmd in {"/mode", "/plan", "/goal"}:
                 target_mode = cmd[1:] if cmd in {"/plan", "/goal"} else arg.casefold()
                 extra_prompt = arg if cmd in {"/plan", "/goal"} else ""

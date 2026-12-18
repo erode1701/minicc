@@ -8,6 +8,9 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
+import threading
+import time
 import warnings
 
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
@@ -78,6 +81,77 @@ def _non_empty_str(val: object, err: str) -> str:
     return val.strip()
 
 
+_LITELLM_LOCK = threading.Lock()
+_LITELLM_RUNTIME: tuple[object, type[Exception], type[Exception]] | None = None
+_TRANSIENT_STATUS_CODES = {429, 502, 503, 504}
+_MAX_TRANSIENT_RETRIES = 2
+_RETRY_BASE_DELAY_SECONDS = 0.8
+
+
+def _load_litellm() -> tuple[object, type[Exception], type[Exception]]:
+    """Lazily import LiteLLM & OpenAIError once so CLI startup stays fast."""
+    global _LITELLM_RUNTIME
+    if _LITELLM_RUNTIME is not None:
+        return _LITELLM_RUNTIME
+    with _LITELLM_LOCK:
+        if _LITELLM_RUNTIME is not None:
+            return _LITELLM_RUNTIME
+        try:
+            import litellm
+            from litellm import Timeout, completion
+            from openai import OpenAIError
+
+            litellm.suppress_debug_info = True
+        except ModuleNotFoundError as error:
+            raise RuntimeError("请先运行 python3 -m pip install -r requirements.txt。") from error
+        _LITELLM_RUNTIME = (completion, Timeout, OpenAIError)
+        return _LITELLM_RUNTIME
+
+
+def warmup_litellm() -> None:
+    """Start a background daemon thread to pre-import LiteLLM while the user types."""
+    if _LITELLM_RUNTIME is not None:
+        return
+
+    def _bg() -> None:
+        try:
+            _load_litellm()
+        except Exception:
+            pass
+
+    threading.Thread(target=_bg, name="minicc-litellm-warmup", daemon=True).start()
+
+
+def _is_transient_error(error: Exception, timeout_cls: type[Exception]) -> bool:
+    if isinstance(error, timeout_cls):
+        return True
+    status = getattr(error, "status_code", None)
+    if isinstance(status, int):
+        return status in _TRANSIENT_STATUS_CODES
+    low = str(error).lower()
+    if "socksio" in low or "api key" in low or "authentication" in low:
+        return False
+    name = type(error).__name__.lower()
+    return "connection" in name or "timeout" in name or "ratelimit" in name
+
+
+def _format_model_error(alias: str, error: Exception, api_key: str) -> str:
+    status = getattr(error, "status_code", None)
+    head = f"模型 {alias} 请求失败（{f'HTTP {status}' if status else type(error).__name__}）"
+    raw = str(error).strip()
+    if api_key and api_key in raw:
+        raw = raw.replace(api_key, "***")
+    raw = re.sub(r"^(?:litellm\.\w+:\s*)+", "", raw)
+    raw = " ".join(raw.split())
+    if not raw:
+        return f"{head}。"
+    limit = 320
+    if len(raw) > limit:
+        cut = raw[:limit].rsplit(" ", 1)[0]
+        raw = (cut if len(cut) >= limit - 40 else raw[:limit]) + "..."
+    return f"{head}：{raw}"
+
+
 def create_model(config: dict, alias: str) -> Complete:
     model = config["models"].get(alias)
     if not isinstance(model, dict):
@@ -94,12 +168,6 @@ def create_model(config: dict, alias: str) -> Complete:
     if not isinstance(extra_body, dict):
         raise ValueError(f"模型 {alias} 的 extra_body 应为对象。")
     api_key = _non_empty_str(os.environ.get(api_key_env, ""), f"模型 {alias} 需要环境变量 {api_key_env}。")
-
-    try:
-        from litellm import Timeout, completion
-        from openai import OpenAIError
-    except ModuleNotFoundError as error:
-        raise RuntimeError("请先运行 python3 -m pip install -r requirements.txt。") from error
 
     def _build_usage(tools: tuple[BaseTool, ...], response: object, usage: object, cost_usd: float | None = None) -> RequestUsage:
         cached = getattr(getattr(usage, "prompt_tokens_details", None), "cached_tokens", None) or getattr(usage, "prompt_cache_hit_tokens", None)
@@ -119,6 +187,7 @@ def create_model(config: dict, alias: str) -> Complete:
         *,
         on_text_delta: Callable[[str], None] | None = None,
     ) -> ModelReply:
+        completion, Timeout, OpenAIError = _load_litellm()
         kwargs = {"tools": tool_definitions(tools)} if tools else {}
         base_params = dict(
             model=route,
@@ -131,57 +200,63 @@ def create_model(config: dict, alias: str) -> Complete:
             **kwargs,
         )
         if on_text_delta is not None:
-            content_parts: list[str] = []
-            tool_slots: dict[int, dict[str, object]] = {}
-            finish_reason: str | None = None
-            last_usage: object = None
-            cost_usd = 0.0
-            try:
+            for attempt in range(_MAX_TRANSIENT_RETRIES + 1):
+                content_parts: list[str] = []
+                tool_slots: dict[int, dict[str, object]] = {}
+                finish_reason: str | None = None
+                last_usage: object = None
+                cost_usd = 0.0
+                emitted_any = False
                 try:
-                    stream = completion(stream=True, stream_options={"include_usage": True}, **base_params)
-                except TypeError:
-                    stream = completion(stream=True, **base_params)
-                for chunk in stream:
-                    chunk_usage = getattr(chunk, "usage", None)
-                    if chunk_usage is not None:
-                        last_usage = chunk_usage
-                    chunk_cost = _extract_cost_usd(chunk, chunk_usage)
-                    if chunk_cost > 0:
-                        cost_usd = chunk_cost
-                    choices = getattr(chunk, "choices", None) or ()
-                    if not choices:
+                    try:
+                        stream = completion(stream=True, stream_options={"include_usage": True}, **base_params)  # type: ignore[operator]
+                    except TypeError:
+                        stream = completion(stream=True, **base_params)  # type: ignore[operator]
+                    for chunk in stream:
+                        chunk_usage = getattr(chunk, "usage", None)
+                        if chunk_usage is not None:
+                            last_usage = chunk_usage
+                        chunk_cost = _extract_cost_usd(chunk, chunk_usage)
+                        if chunk_cost > 0:
+                            cost_usd = chunk_cost
+                        choices = getattr(chunk, "choices", None) or ()
+                        if not choices:
+                            continue
+                        choice = choices[0]
+                        if fr := getattr(choice, "finish_reason", None):
+                            finish_reason = fr
+                        delta = getattr(choice, "delta", None)
+                        if delta is None:
+                            continue
+                        text = getattr(delta, "content", None)
+                        if isinstance(text, str) and text:
+                            content_parts.append(text)
+                            emitted_any = True
+                            on_text_delta(text)
+                        for tc in getattr(delta, "tool_calls", None) or ():
+                            idx = getattr(tc, "index", None)
+                            slot = tool_slots.setdefault(
+                                idx if isinstance(idx, int) else len(tool_slots),
+                                {"id": "", "type": "function", "name": "", "arguments": []},
+                            )
+                            if isinstance(tc_id := getattr(tc, "id", None), str) and tc_id:
+                                slot["id"] = tc_id
+                            if isinstance(tc_type := getattr(tc, "type", None), str) and tc_type:
+                                slot["type"] = tc_type
+                            fn = getattr(tc, "function", None)
+                            if fn is not None:
+                                if isinstance(fn_name := getattr(fn, "name", None), str) and fn_name:
+                                    slot["name"] = f"{slot['name']}{fn_name}"
+                                if isinstance(fn_args := getattr(fn, "arguments", None), str) and fn_args:
+                                    slot["arguments"].append(fn_args)  # type: ignore[union-attr]
+                    break
+                except (Timeout, OpenAIError) as error:
+                    if not emitted_any and attempt < _MAX_TRANSIENT_RETRIES and _is_transient_error(error, Timeout):
+                        time.sleep(_RETRY_BASE_DELAY_SECONDS * (2**attempt))
                         continue
-                    choice = choices[0]
-                    if fr := getattr(choice, "finish_reason", None):
-                        finish_reason = fr
-                    delta = getattr(choice, "delta", None)
-                    if delta is None:
-                        continue
-                    text = getattr(delta, "content", None)
-                    if isinstance(text, str) and text:
-                        content_parts.append(text)
-                        on_text_delta(text)
-                    for tc in getattr(delta, "tool_calls", None) or ():
-                        idx = getattr(tc, "index", None)
-                        slot = tool_slots.setdefault(
-                            idx if isinstance(idx, int) else len(tool_slots),
-                            {"id": "", "type": "function", "name": "", "arguments": []},
-                        )
-                        if isinstance(tc_id := getattr(tc, "id", None), str) and tc_id:
-                            slot["id"] = tc_id
-                        if isinstance(tc_type := getattr(tc, "type", None), str) and tc_type:
-                            slot["type"] = tc_type
-                        fn = getattr(tc, "function", None)
-                        if fn is not None:
-                            if isinstance(fn_name := getattr(fn, "name", None), str) and fn_name:
-                                slot["name"] = f"{slot['name']}{fn_name}"
-                            if isinstance(fn_args := getattr(fn, "arguments", None), str) and fn_args:
-                                slot["arguments"].append(fn_args)  # type: ignore[union-attr]
-            except Timeout as error:
-                raise ModelRequestError("模型请求超时。") from error
-            except OpenAIError as error:
-                status = getattr(error, "status_code", None)
-                raise ModelRequestError(f"模型 {alias} 请求失败（{f'HTTP {status}' if status else type(error).__name__}）。") from error
+                    if isinstance(error, Timeout):
+                        raise ModelRequestError("模型请求超时。") from error
+                    raise ModelRequestError(_format_model_error(alias, error, api_key)) from error
 
             if finish_reason == "length":
                 raise RuntimeError("模型回复达到长度限制，请缩小问题范围后重试。")
@@ -203,13 +278,18 @@ def create_model(config: dict, alias: str) -> Complete:
                 _build_usage(tools, None, last_usage, cost_usd=cost_usd),
             )
 
-        try:
-            response = completion(stream=False, **base_params)
-        except Timeout as error:
-            raise ModelRequestError("模型请求超时。") from error
-        except OpenAIError as error:
-            status = getattr(error, "status_code", None)
-            raise ModelRequestError(f"模型 {alias} 请求失败（{f'HTTP {status}' if status else type(error).__name__}）。") from error
+        response = None
+        for attempt in range(_MAX_TRANSIENT_RETRIES + 1):
+            try:
+                response = completion(stream=False, **base_params)  # type: ignore[operator]
+                break
+            except (Timeout, OpenAIError) as error:
+                if attempt < _MAX_TRANSIENT_RETRIES and _is_transient_error(error, Timeout):
+                    time.sleep(_RETRY_BASE_DELAY_SECONDS * (2**attempt))
+                    continue
+                if isinstance(error, Timeout):
+                    raise ModelRequestError("模型请求超时。") from error
+                raise ModelRequestError(_format_model_error(alias, error, api_key)) from error
 
         if not response.choices:
             raise RuntimeError(f"模型 {alias} 没有返回回复。")

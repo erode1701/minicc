@@ -7,6 +7,7 @@ from collections.abc import Callable
 import logging
 import math
 import re
+import warnings
 
 _TOKEN_RE = re.compile(r"[\u3400-\u9fff]+|[a-z0-9]+(?:[-_][a-z0-9]+)*", re.IGNORECASE)
 _CJK_RE = re.compile(r"[\u3400-\u9fff]+")
@@ -23,7 +24,9 @@ def tokenize(text: str, *, drop_stopwords: bool = False) -> list[str]:
     for chunk in _TOKEN_RE.findall(text.casefold()):
         if _CJK_RE.fullmatch(chunk):
             try:
-                import jieba
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", SyntaxWarning)
+                    import jieba
 
                 jieba.setLogLevel(logging.ERROR)
                 terms.extend(term.strip() for term in jieba.cut_for_search(chunk) if term.strip())

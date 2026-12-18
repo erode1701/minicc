@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "minicc-harness"
+version = "0.1.1"
+description = "MiniCC Harness — Five-layer Python CLI Agent Harness"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "litellm-core==1.110.2",
+    "jsonschema==4.26.0",
+    "prompt_toolkit>=3.0.40,<4",
+    "PyYAML>=6.0,<7",
+    "rich>=13.7.0,<15",
+    "regex>=2024.11.6,<2027",
+    "jieba>=0.42.1,<0.43",
+    "fastembed>=0.7,<1",
+    "socksio>=1,<2",
+]
+
+[project.scripts]
+minicc = "src.app.chat:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"models.json" = "src/app/models.default.json"

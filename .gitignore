@@ -23,3 +23,9 @@ docs/rules/
 
 # Generated evaluation reports
 evals/tools/reports/
+
+# Local build & versioned release artifacts
+releases/
+build/
+dist/
+*.egg-info/

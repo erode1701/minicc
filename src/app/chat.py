@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from importlib import metadata as importlib_metadata
 import os
 from pathlib import Path
 import sys
@@ -25,13 +26,38 @@ from src.runtime.session.chat_session import ChatSession
 from src.runtime.task.state import TaskStateStore
 
 
+def _package_version() -> str:
+    try:
+        version = importlib_metadata.version("minicc-harness")
+    except importlib_metadata.PackageNotFoundError:
+        version = "dev"
+    commit = os.environ.get("MINICC_BUILD_COMMIT", "").strip()
+    return f"minicc {version} ({commit})" if commit else f"minicc {version}"
+
+
+def _resolve_models_config() -> Path:
+    env_path = os.environ.get("MINICC_MODELS_CONFIG", "").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    candidates = (
+        Path(__file__).resolve().parents[2] / "models.json",
+        Path.home() / ".minicc" / "models.json",
+        Path(__file__).resolve().parent / "models.default.json",
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return candidates[0]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="MiniCC 终端对话")
+    parser.add_argument("--version", action="version", version=_package_version())
     parser.add_argument("--chat-only", action="store_true", help="禁用工作区工具；保留长期记忆")
     parser.add_argument("--mode", choices=("normal", "plan", "goal"), default="normal", help="初始运行模式")
     args = parser.parse_args()
 
-    config_path = Path(os.environ.get("MINICC_MODELS_CONFIG") or Path(__file__).resolve().parents[2] / "models.json")
+    config_path = _resolve_models_config()
     mcp_manager: McpManager | None = None
     try:
         config = load_model_config(config_path)
