@@ -1,9 +1,8 @@
-"""Skill discovery, matching, state, and loading for the MiniCC harness."""
+"""Skill discovery, matching, governance, versioning, ingestion, and loading for the MiniCC harness."""
 
+from src.harness.skills.ingestion import SkillEnricher, extract_sidecar_metadata
 from src.harness.skills.marketplace import SkillSearchResult, SkillsCatalogClient
-from src.harness.skills.models import Skill, SkillProvider
-from src.harness.skills.registry import SkillRegistry
-from src.harness.skills.state import SkillStateStore
+from src.harness.skills.registry import Skill, SkillProvider, SkillRegistry, SkillSelector
 from src.harness.skills.tool import InstallSkillTool, LoadSkillTool, SearchSkillsTool
 
 __all__ = [
@@ -11,9 +10,11 @@ __all__ = [
     "LoadSkillTool",
     "SearchSkillsTool",
     "Skill",
+    "SkillEnricher",
     "SkillProvider",
     "SkillRegistry",
     "SkillSearchResult",
+    "SkillSelector",
     "SkillsCatalogClient",
-    "SkillStateStore",
+    "extract_sidecar_metadata",
 ]

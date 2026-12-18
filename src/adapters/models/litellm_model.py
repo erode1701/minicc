@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
-from functools import lru_cache
+from collections.abc import Callable
 import json
+import logging
+import math
 import os
 from pathlib import Path
 import warnings
 
-# Prevent LiteLLM from blocking startup on remote price-map network requests
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 warnings.filterwarnings("ignore", message=".*TypedDict class.*ReadOnly.*", category=UserWarning)
 
 from src.harness.agent_loop.run_turn import Complete, Message, ModelReply, ModelRequestError, RequestUsage
 from src.harness.tools.base import BaseTool, ToolCall, schema_size, tool_definitions
+
+logger = logging.getLogger(__name__)
 
 
 def _wire_message(message: Message) -> dict:
@@ -22,18 +25,21 @@ def _wire_message(message: Message) -> dict:
         wire["tool_call_id"] = message["call_id"]
     if "tool_calls" in message:
         wire["tool_calls"] = [
-            {"id": call.call_id, "type": "function", "function": {"name": call.name, "arguments": call.arguments}}
-            for call in message["tool_calls"]
+            {"id": c.call_id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}}
+            for c in message["tool_calls"]
         ]
     return wire
 
 
 def load_model_config(config_path: Path) -> dict:
-    with config_path.open(encoding="utf-8") as config_file:
-        config = json.load(config_file)
-
+    config = json.loads(config_path.read_text(encoding="utf-8"))
     if not isinstance(config, dict) or not isinstance(config.get("models"), dict):
         raise ValueError("模型配置需要包含 models 对象。")
+    if config.get("context_budget") is not None and not isinstance(config["context_budget"], dict):
+        raise ValueError("context_budget 配置必须是对象。")
+    for alias, entry in config["models"].items():
+        if isinstance(entry, dict) and entry.get("context_budget") is not None and not isinstance(entry["context_budget"], dict):
+            raise ValueError(f"模型 {alias} 的 context_budget 配置必须是对象。")
     return config
 
 
@@ -43,10 +49,8 @@ def model_labels(config: dict) -> dict[str, str]:
         if not isinstance(model, dict) or not isinstance(model.get("model"), str):
             labels[alias] = "配置有误"
             continue
-
-        route = model["model"]
-        provider, separator, name = route.partition("/")
-        label = f"{model.get('provider_label') or provider} / {name}" if separator else route
+        provider, sep, name = model["model"].partition("/")
+        label = f"{model.get('provider_label') or provider} / {name}" if sep else model["model"]
         key_env = model.get("api_key_env")
         if not isinstance(key_env, str) or not os.environ.get(key_env, "").strip():
             label += "（缺少密钥）"
@@ -54,32 +58,42 @@ def model_labels(config: dict) -> dict[str, str]:
     return labels
 
 
+def _extract_cost_usd(response: object, usage: object) -> float:
+    hidden = getattr(response, "_hidden_params", None)
+    candidates = [
+        hidden.get("response_cost") if isinstance(hidden, dict) else None,
+        getattr(response, "response_cost", None),
+        getattr(usage, "cost", None),
+        getattr(usage, "cost_usd", None),
+    ]
+    for value in candidates:
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0:
+            return float(value)
+    return 0.0
+
+
+def _non_empty_str(val: object, err: str) -> str:
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(err)
+    return val.strip()
+
+
 def create_model(config: dict, alias: str) -> Complete:
     model = config["models"].get(alias)
     if not isinstance(model, dict):
         raise ValueError(f"模型 {alias} 未注册，请检查模型配置。")
-
-    route = model.get("model")
-    api_key_env = model.get("api_key_env")
+    route = _non_empty_str(model.get("model"), f"模型 {alias} 缺少有效的 model 路由。")
+    api_key_env = _non_empty_str(model.get("api_key_env"), f"模型 {alias} 缺少有效的 api_key_env。")
     api_base = model.get("api_base")
-    api_base_env = model.get("api_base_env")
+    if api_base is not None:
+        api_base = _non_empty_str(api_base, f"模型 {alias} 的 api_base 应为非空字符串。")
+    if (api_base_env := model.get("api_base_env")) is not None:
+        env_key = _non_empty_str(api_base_env, f"模型 {alias} 的 api_base_env 应为非空字符串。")
+        api_base = os.environ.get(env_key, "").strip() or api_base
     extra_body = model.get("extra_body", {})
-    if not isinstance(route, str) or not route.strip():
-        raise ValueError(f"模型 {alias} 缺少有效的 model 路由。")
-    if not isinstance(api_key_env, str) or not api_key_env.strip():
-        raise ValueError(f"模型 {alias} 缺少有效的 api_key_env。")
-    if api_base is not None and (not isinstance(api_base, str) or not api_base.strip()):
-        raise ValueError(f"模型 {alias} 的 api_base 应为非空字符串。")
-    if api_base_env is not None:
-        if not isinstance(api_base_env, str) or not api_base_env.strip():
-            raise ValueError(f"模型 {alias} 的 api_base_env 应为非空字符串。")
-        api_base = os.environ.get(api_base_env, "").strip() or api_base
     if not isinstance(extra_body, dict):
         raise ValueError(f"模型 {alias} 的 extra_body 应为对象。")
-
-    api_key = os.environ.get(api_key_env, "").strip()
-    if not api_key:
-        raise ValueError(f"模型 {alias} 需要环境变量 {api_key_env}。")
+    api_key = _non_empty_str(os.environ.get(api_key_env, ""), f"模型 {alias} 需要环境变量 {api_key_env}。")
 
     try:
         from litellm import Timeout, completion
@@ -87,103 +101,197 @@ def create_model(config: dict, alias: str) -> Complete:
     except ModuleNotFoundError as error:
         raise RuntimeError("请先运行 python3 -m pip install -r requirements.txt。") from error
 
-    def complete(messages: list[Message], tools: tuple[BaseTool, ...], timeout: float) -> ModelReply:
-        options = {}
-        if tools:
-            options["tools"] = tool_definitions(tools)
-        try:
-            response = completion(
-                model=route,
-                messages=[_wire_message(message) for message in messages],
-                api_key=api_key,
-                api_base=api_base,
-                extra_body=extra_body,
-                timeout=timeout,
-                stream=False,
-                num_retries=0,
-                **options,
+    def _build_usage(tools: tuple[BaseTool, ...], response: object, usage: object, cost_usd: float | None = None) -> RequestUsage:
+        cached = getattr(getattr(usage, "prompt_tokens_details", None), "cached_tokens", None) or getattr(usage, "prompt_cache_hit_tokens", None)
+        return RequestUsage(
+            model=alias,
+            input_tokens=getattr(usage, "prompt_tokens", None),
+            output_tokens=getattr(usage, "completion_tokens", None),
+            cached_input_tokens=cached,
+            tool_schema_bytes=schema_size(tools) if tools else 0,
+            cost_usd=_extract_cost_usd(response, usage) if cost_usd is None else cost_usd,
+        )
+
+    def complete(
+        messages: list[Message],
+        tools: tuple[BaseTool, ...],
+        timeout: float,
+        *,
+        on_text_delta: Callable[[str], None] | None = None,
+    ) -> ModelReply:
+        kwargs = {"tools": tool_definitions(tools)} if tools else {}
+        base_params = dict(
+            model=route,
+            messages=[_wire_message(m) for m in messages],
+            api_key=api_key,
+            api_base=api_base,
+            extra_body=extra_body,
+            timeout=timeout,
+            num_retries=0,
+            **kwargs,
+        )
+        if on_text_delta is not None:
+            content_parts: list[str] = []
+            tool_slots: dict[int, dict[str, object]] = {}
+            finish_reason: str | None = None
+            last_usage: object = None
+            cost_usd = 0.0
+            try:
+                try:
+                    stream = completion(stream=True, stream_options={"include_usage": True}, **base_params)
+                except TypeError:
+                    stream = completion(stream=True, **base_params)
+                for chunk in stream:
+                    chunk_usage = getattr(chunk, "usage", None)
+                    if chunk_usage is not None:
+                        last_usage = chunk_usage
+                    chunk_cost = _extract_cost_usd(chunk, chunk_usage)
+                    if chunk_cost > 0:
+                        cost_usd = chunk_cost
+                    choices = getattr(chunk, "choices", None) or ()
+                    if not choices:
+                        continue
+                    choice = choices[0]
+                    if fr := getattr(choice, "finish_reason", None):
+                        finish_reason = fr
+                    delta = getattr(choice, "delta", None)
+                    if delta is None:
+                        continue
+                    text = getattr(delta, "content", None)
+                    if isinstance(text, str) and text:
+                        content_parts.append(text)
+                        on_text_delta(text)
+                    for tc in getattr(delta, "tool_calls", None) or ():
+                        idx = getattr(tc, "index", None)
+                        slot = tool_slots.setdefault(
+                            idx if isinstance(idx, int) else len(tool_slots),
+                            {"id": "", "type": "function", "name": "", "arguments": []},
+                        )
+                        if isinstance(tc_id := getattr(tc, "id", None), str) and tc_id:
+                            slot["id"] = tc_id
+                        if isinstance(tc_type := getattr(tc, "type", None), str) and tc_type:
+                            slot["type"] = tc_type
+                        fn = getattr(tc, "function", None)
+                        if fn is not None:
+                            if isinstance(fn_name := getattr(fn, "name", None), str) and fn_name:
+                                slot["name"] = f"{slot['name']}{fn_name}"
+                            if isinstance(fn_args := getattr(fn, "arguments", None), str) and fn_args:
+                                slot["arguments"].append(fn_args)  # type: ignore[union-attr]
+            except Timeout as error:
+                raise ModelRequestError("模型请求超时。") from error
+            except OpenAIError as error:
+                status = getattr(error, "status_code", None)
+                raise ModelRequestError(f"模型 {alias} 请求失败（{f'HTTP {status}' if status else type(error).__name__}）。") from error
+
+            if finish_reason == "length":
+                raise RuntimeError("模型回复达到长度限制，请缩小问题范围后重试。")
+            if finish_reason is not None and finish_reason not in {"stop", "tool_calls"}:
+                raise RuntimeError("模型没有返回完整的对话回复。")
+            calls: list[ToolCall] = []
+            for idx in sorted(tool_slots):
+                slot = tool_slots[idx]
+                if slot["type"] != "function" or not slot["id"] or not slot["name"]:
+                    raise RuntimeError("模型返回了无法识别的工具调用或参数。")
+                calls.append(ToolCall(str(slot["id"]), str(slot["name"]), "".join(slot["arguments"])))  # type: ignore[arg-type]
+            if finish_reason == "tool_calls" and not calls:
+                raise RuntimeError("模型报告了工具调用，但响应中缺少调用内容。")
+            if finish_reason is None and not content_parts and not calls:
+                raise RuntimeError(f"模型 {alias} 没有返回回复。")
+            return ModelReply(
+                "".join(content_parts) if content_parts else None,
+                tuple(calls),
+                _build_usage(tools, None, last_usage, cost_usd=cost_usd),
             )
+
+        try:
+            response = completion(stream=False, **base_params)
         except Timeout as error:
             raise ModelRequestError("模型请求超时。") from error
         except OpenAIError as error:
             status = getattr(error, "status_code", None)
-            reason = f"HTTP {status}" if status else type(error).__name__
-            raise ModelRequestError(f"模型 {alias} 请求失败（{reason}）。") from error
+            raise ModelRequestError(f"模型 {alias} 请求失败（{f'HTTP {status}' if status else type(error).__name__}）。") from error
 
         if not response.choices:
             raise RuntimeError(f"模型 {alias} 没有返回回复。")
-
         choice = response.choices[0]
         if choice.finish_reason == "length":
             raise RuntimeError("模型回复达到长度限制，请缩小问题范围后重试。")
         if choice.finish_reason not in {"stop", "tool_calls"} or choice.message.role != "assistant":
             raise RuntimeError("模型没有返回完整的对话回复。")
+
         calls = []
         for call in choice.message.tool_calls or ():
-            if call.type != "function" or not isinstance(call.id, str) or not isinstance(call.function.name, str):
-                raise RuntimeError("模型返回了无法识别的工具调用。")
-            arguments = call.function.arguments
-            if not isinstance(arguments, str):
-                raise RuntimeError("模型返回了无法回传的工具参数。")
-            calls.append(ToolCall(call.id, call.function.name, arguments))
+            if call.type != "function" or not isinstance(call.id, str) or not isinstance(call.function.name, str) or not isinstance(call.function.arguments, str):
+                raise RuntimeError("模型返回了无法识别的工具调用或参数。")
+            calls.append(ToolCall(call.id, call.function.name, call.function.arguments))
         if choice.finish_reason == "tool_calls" and not calls:
             raise RuntimeError("模型报告了工具调用，但响应中缺少调用内容。")
 
         usage = getattr(response, "usage", None)
-        details = getattr(usage, "prompt_tokens_details", None)
-        cached = getattr(details, "cached_tokens", None)
-        if cached is None:
-            cached = getattr(usage, "prompt_cache_hit_tokens", None)
-        return ModelReply(
-            choice.message.content,
-            tuple(calls),
-            RequestUsage(
-                model=alias,
-                input_tokens=getattr(usage, "prompt_tokens", None),
-                output_tokens=getattr(usage, "completion_tokens", None),
-                cached_input_tokens=cached,
-                tool_schema_bytes=schema_size(tools) if tools else 0,
-            ),
-        )
+        return ModelReply(choice.message.content, tuple(calls), _build_usage(tools, response, usage))
 
     return complete
 
 
 def create_memory_embedder(config: dict):
-    """Build a lazy, on-device FastEmbed model for memory vectors."""
     settings = config.get("memory_embeddings")
     if settings is False:
         return None
     if settings is not None and not isinstance(settings, dict):
         raise ValueError("memory_embeddings 配置必须是对象。")
     settings = settings or {}
-    model_name = settings.get("model", "BAAI/bge-small-zh-v1.5")
+    model_name = _non_empty_str(settings.get("model", "BAAI/bge-small-zh-v1.5"), "memory_embeddings.model 必须是非空字符串。")
     cache_dir = settings.get("cache_dir")
-    if not isinstance(model_name, str) or not model_name.strip():
-        raise ValueError("memory_embeddings.model 必须是非空字符串。")
-    if cache_dir is not None and (not isinstance(cache_dir, str) or not cache_dir.strip()):
-        raise ValueError("memory_embeddings.cache_dir 必须是非空路径。")
+    if cache_dir is not None:
+        cache_dir = _non_empty_str(cache_dir, "memory_embeddings.cache_dir 必须是非空路径。")
+    local_files_only = settings.get("local_files_only", False)
+    if not isinstance(local_files_only, bool):
+        raise ValueError("memory_embeddings.local_files_only 必须是布尔值。")
 
     class LocalMemoryEmbedder:
-        @lru_cache(maxsize=1)
+        def __init__(self) -> None:
+            self._loaded: object | None = None
+            self._failed = False
+
         def _model(self):
+            if self._failed:
+                return None
+            if self._loaded is not None:
+                return self._loaded
+            try:
+                from loguru import logger as loguru_logger
+
+                loguru_logger.disable("fastembed")
+            except (ImportError, AttributeError):
+                pass
             try:
                 from fastembed import TextEmbedding
-            except ModuleNotFoundError as error:
-                raise RuntimeError(
-                    "本地 Memory 向量检索需要安装 FastEmbed；请重新安装 requirements.txt 中的依赖。"
-                ) from error
-            return TextEmbedding(model_name=model_name.strip(), cache_dir=cache_dir)
+
+                init_kwargs: dict[str, object] = {"model_name": model_name, "cache_dir": cache_dir}
+                if local_files_only:
+                    init_kwargs["local_files_only"] = True
+                self._loaded = TextEmbedding(**init_kwargs)
+            except Exception as error:
+                self._failed = True
+                logger.debug("FastEmbed unavailable (%s); falling back to BM25-only retrieval.", error)
+                return None
+            return self._loaded
 
         def __call__(self, text: str) -> tuple[str, list[float]] | None:
             return self.embed_many([text])[0]
 
         def embed_many(self, texts: list[str]) -> list[tuple[str, list[float]] | None]:
-            vectors = self._model().embed(texts)
-            return [
-                (self.model_name, [float(value) for value in vector.tolist()])
-                for vector in vectors
-            ]
+            if not texts:
+                return []
+            model = self._model()
+            if model is None:
+                return [None] * len(texts)
+            try:
+                return [(self.model_name, [float(v) for v in vec.tolist()]) for vec in model.embed(texts)]
+            except Exception as error:
+                self._failed = True
+                logger.debug("FastEmbed inference failed (%s); falling back to BM25-only retrieval.", error)
+                return [None] * len(texts)
 
-    LocalMemoryEmbedder.model_name = f"fastembed:{model_name.strip()}"
+    LocalMemoryEmbedder.model_name = f"fastembed:{model_name}"
     return LocalMemoryEmbedder()

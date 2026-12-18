@@ -1,69 +1,85 @@
-# MiniCC 架构与代码目录
+# MiniCC 系统架构、代码拓扑与依赖边界
 
-首个任务切片确定语言、界面形态、通信方式和存储实现。产品范围与验收见[项目目标](goal.md)。
+文档分层归属见 [docs/AGENTS.md](AGENTS.md)，工程规范与 Review 防线见 [docs/rules/](rules/README.md)。
 
-## 运行结构
+## 一、运行形态与五层单向架构
 
-采用本地运行时，界面可独立连接。界面提交消息、订阅进度、展示提问和产物。运行时关联会话与任务，管理执行、取消、人工等待、恢复和完成，并维护任务的权威状态。
+MiniCC 采用本地五层单向架构（`app` -> `client` -> `runtime` -> `harness` -> `adapters`），共 **41 个核心 Python 源码模块**（由 `scripts/verify_repo.py` AST 静态门禁保证零跨层违规）：
 
-任务运行时驱动 Agent Loop。每轮由 Context 选择目标、规则、历史、偏好、Skill、工具描述和必要的执行结果，经模型适配层调用模型。Loop 根据回复执行工具、提出问题、继续迭代或交付结果。运行时保存用户决定、工具结果及产物引用，并按任务关联模型调用与验证证据。
+```mermaid
+flowchart TD
+    APP["app · 顶层启动与依赖装配 (chat.py)"] --> CLIENT["client · 终端交互与 TUI 面板"]
+    APP --> RUNTIME["runtime · 会话、任务状态与 HITL 契约"]
+    APP --> HARNESS["harness · Agent Loop / Context / Tools / Memory / Skills / SubAgents"]
+    APP --> ADAPTERS["adapters · LiteLLM / MCP stdio / Seatbelt Sandbox / Atomic JSON"]
+    CLIENT --> RUNTIME
+    CLIENT --> HARNESS
+    CLIENT --> ADAPTERS
+    RUNTIME --> HARNESS
+    RUNTIME --> ADAPTERS
+    HARNESS --> ADAPTERS
+```
 
-## 代码目录
+- **数据与控制流**：`app/chat.py` 读取 [`models.json`](../models.json) 并完成全栈依赖注入；`client` 接收终端输入与斜杠命令，驱动 `runtime/session/chat_session.py`；`ChatSession` 维护运行模式（`normal` / `plan` / `goal`）与跨进程断点（`checkpoint.json`），调用 `harness/agent_loop/run_turn.py` 生成器状态机；每次模型请求前由 `ContextAssembler` 按预算组装 `MINICC.md`、`TaskState`、Skill 摘要、Memory 与压缩历史，经 `adapters/models/litellm_model.py` 请求模型；工具调用统一经 `ToolExecutor`、`Workspace`、`sandbox/executor.py` 与 `mcp/client.py` 受控执行。
 
-下图是目标布局。实现时按实际交付内容建立源码目录，并沿这里约定的位置组织模块。
+## 二、真实代码目录拓扑（100% 对齐当前仓库）
 
 ```text
 MiniCC/
-├── src/
-│   ├── app/                     # 启动入口与具体依赖装配
-│   ├── client/                  # 聊天、进度、确认交互、产物展示
-│   ├── runtime/                 # 任务生命周期与界面契约
-│   │   ├── session/             # 会话、消息历史与存储接口
-│   │   ├── task/                # 任务状态、Goal、Plan、取消和恢复
-│   │   └── hitl/                # 澄清问题、授权请求与回答
+├── README.md                        # 项目简介与文档入口
+├── models.json                      # 模型别名、Context 预算、Profile 与 MCP Server 配置
+├── src/                             # 产品核心源码（5 层共 41 个 .py 文件）
+│   ├── app/
+│   │   └── chat.py                  # CLI 入口、参数解析与全栈组件依赖注入装配
+│   ├── client/
+│   │   ├── terminal_chat.py         # 终端多轮主循环、HITL 交互框与免 ID 斜杠命令管理
+│   │   └── tui_selector.py          # prompt_toolkit 键鼠 TUI 选择器与 / 命令补全
+│   ├── runtime/
+│   │   ├── session/chat_session.py  # Normal/Plan/Goal 模式、Goal 续跑与 session/checkpoint 持久化
+│   │   ├── task/state.py            # TaskState / PlanStep 模型与带锁存储 TaskStateStore
+│   │   └── hitl/contracts.py        # ask_user 澄清提问与 update_plan 计划审批工具
 │   ├── harness/
-│   │   ├── agent_loop/          # 模型与工具循环，ReAct 等策略
-│   │   ├── context/             # 模型输入装配、选材、预算与压缩
-│   │   ├── memory/              # 跨聊天偏好、来源与纠正
-│   │   ├── skills/              # 产品运行时的 Skill 发现与加载
-│   │   ├── tools/               # 工具注册、校验、分发与结果
-│   │   │   └── builtin/         # 工作区文件、命令等内置工具
-│   │   ├── permission/          # 工具操作的授权判断与范围校验
-│   │   ├── hooks/               # 生命周期事件与扩展回调
-│   │   └── orchestration/
-│   │       ├── subagents/        # 子任务委派与结果回收
-│   │       └── teams/            # 共享任务与成员协调
+│   │   ├── agent_loop/run_turn.py   # Generator 状态机、预算检查点、去重与 resume_pause 恢复
+│   │   ├── context/                 # ContextBudget、ContextAssembler 与 PromptCatalog (3 文件)
+│   │   ├── memory/                  # MemoryStore、MemoryManager 与 remember/search 工具 (4 文件)
+│   │   ├── retrieval/lexical.py     # Memory 与 Skill 共享静默 jieba 分词、BM25 与向量融合
+│   │   ├── skills/                  # Skill 平台化 V2：注册表/四级漏斗/入库/SemVer快照/多源安装/工具 (6 文件)
+│   │   ├── tools/                   # BaseTool/ApprovalSpec、ToolRegistry、ToolExecutor 与 9 内置工具 (12 文件)
+│   │   ├── permission/              # Workspace dir_fd 隔离、敏感路径拦截与原子交换 (2 文件)
+│   │   └── orchestration/subagents/ # 四角色上下文隔离 SubAgentRunner 与委派工具 (1 文件)
 │   └── adapters/
-│       ├── models/              # 模型 API、流式响应、错误与用量
-│       ├── storage/             # 会话、任务、偏好等的落盘实现
-│       ├── mcp/                 # MCP 连接、能力发现与映射
-│       ├── sandbox/             # 执行隔离的具体实现
-│       └── telemetry/           # 运行记录输出与聚合
-├── tests/                       # 集成与端到端验证
-├── evals/                       # 真实任务样例与对照评测
+│       ├── models/litellm_model.py  # LiteLLM 模型补全适配与懒加载本地 FastEmbed 工厂
+│       ├── mcp/client.py            # 标准库 subprocess + JSON-RPC 2.0 over stdio MCP 客户端
+│       ├── sandbox/executor.py      # macOS sandbox-exec Seatbelt 策略生成与进程包装
+│       └── storage/                 # json_file.py（state_root/flock/原子 JSON）与 trace_log.py（JSONL Trace 日志） (2 文件)
+├── tests/                           # 单元测试与逆风边界回归套件（unittest）
+├── evals/                           # 离线黄金评测套件、Skill V2 专项评测与 L1-L4 Tool 专项评测体系
+│   ├── README.md                    # 评测导航入口（离线六大黄金场景 + L1-L4 Tool + Skill V2 专项）
+│   ├── run_eval_suite.py            # 离线六大核心黄金评测套件（零外部 API Key）
+│   ├── skills/                      # Skill 平台化 V2 五维离线专项评测（规模/检索/安全/版本/开源兼容）
+│   └── tools/                       # L1-L4 用例定义、Runner、三格式报告渲染器与 CLI
+├── scripts/
+│   └── verify_repo.py               # 五合一仓库机械门禁（死链/AST依赖/评测引用/单测/离线评测）
 ├── docs/
-│   ├── goal.md
-│   ├── architecture.md
-│   ├── specs/                   # 各模块当前有效的已确认 spec
-│   ├── modules/                 # 各模块实际设计、实现逻辑和验证
-│   ├── rules/                   # 按主题维护的持续项目约束
-│   ├── workflow/                # 项目协作和 Codex 设置说明
-│   └── decisions/               # 项目决策依据、取舍和后续条件
-└── .codex/                      # Codex 项目设置与 Hooks（按需建立）
+│   ├── AGENTS.md                    # docs/ 分层归属总纲与写作红线
+│   ├── architecture.md              # 本文件：五层拓扑、跨层依赖矩阵与仓库门禁说明
+│   ├── rules/                       # 编码规范、Review 防线与 Git/文档卫生
+│   └── subsystems/                  # 子系统详细设计目录（预留留空）
+└── .github/workflows/tool-eval.yml  # GitHub Actions 双阶段（离线 L1-L2 + DeepSeek L1-L4）CI
 ```
 
-## 实现边界
+## 三、跨层依赖矩阵（由 `scripts/verify_repo.py` AST 静态卡口）
 
-- **依赖方向。** Client 通过运行时契约读状态和提交请求。Runtime 驱动 Harness；Harness 接受数据视图和能力接口，返回执行结果。接口定义靠近使用方，具体适配器由 App 注入。
-- **状态与上下文。** 会话保存历史，任务保存已确认的目标、可调整的计划及执行进度，Memory 保存可纠正的跨聊偏好。Context 为当次请求选材，按需引用原始日志和产物。当前任务的明确要求可以覆盖偏好。
-- **人工交接与工具。** HITL 按任务和请求记录问题、决定及恢复位置。需求澄清更新任务要求，工具批准绑定操作和授权范围。内置工具和 MCP 工具经过同一权限入口，Sandbox 落实本地执行限制，远端操作受对应服务的身份与权限限制。
-- **恢复。** 界面重连时获取任务快照及后续更新，恢复待答事项与结果。先验证运行时存活时的重连。运行时退出后的自动续做单独设计，结果未知的外部操作先核对再决定如何继续。
-- **观测。** 记录每次模型请求的用量和上下文来源，关联重试、压缩、等待及子任务。按整项任务汇总 Token，缓存用量单列。Tests 验证行为，Evals 比较交付质量、用量、耗时和用户介入。
+接口定义靠近消费方，具体基础设施实现由 `app/chat.py` 注入。各层 `import` 规则如下：
 
-## 实施顺序
+| 源码层级 | 允许导入的目标层 / 白名单 | 严禁导入的反向依赖红线 |
+| --- | --- | --- |
+| **`app`** (`src/app/**`) | `app`、`client`、`runtime`、`harness`、`adapters` | 无（自身禁止被任何下层反向导入） |
+| **`client`** (`src/client/**`) | `client`、`runtime`、`harness`、`adapters` | 严禁导入 `src.app` |
+| **`runtime`** (`src/runtime/**`) | `runtime`、`harness`、`adapters` | 严禁导入 `src.client`、`src.app` |
+| **`harness`** (`src/harness/**`) | `harness`、`adapters` 及纯任务状态数据协议白名单 `src.runtime.task.state` | 严禁导入 `src.app`、`src.client` 及 `src.runtime.session`、`src.runtime.hitl` |
+| **`adapters`** (`src/adapters/**`) | `adapters`；仅 `models` 与 `mcp` 可引用端口协议白名单（`src.harness.tools.base`、`src.harness.tools.registry`、`src.harness.agent_loop.run_turn`） | 严禁导入 `src.app`、`src.client`、`src.runtime`（全部）及 `src.harness` 其余业务子包；`storage` 与 `sandbox` 零跨层依赖 |
 
-首个切片用单 Agent、一个模型适配、最小状态持久化和受限工作区工具完成一项真实仓库改动。验收关键选择能询问、切走后能继续、交付可验证，再用短任务检查响应。Memory、Skill、MCP、Hooks、SubAgent 和 Team 由真实场景拉动实现。复用模型适配或 Loop 时，保留对上下文装配、逐次用量和人工等待的控制。
+## 四、仓库机械门禁与测试闭环
 
-## 模块文档
-
-当前有效的模块 spec 放在 `docs/specs/<模块名>.md`；模块实际设计、实现逻辑、边界、运行方式和验证证据放在 `docs/modules/<模块名>.md`。重要方案取舍、问题根因、Code Review 发现及修复结论精简记录在[项目决策记录](decisions/README.md)，模块文档和 spec 链接相关记录，避免复制整段过程。
+每次核心改动均通过一键硬门禁 `.venv/bin/python scripts/verify_repo.py` 自动校验：全仓零死链、五层 AST 跨层依赖零违规、`evals` 规格引用有效、全量单测与 6 大离线黄金评测 100% 通过。

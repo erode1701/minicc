@@ -1,6 +1,7 @@
 litellm-core==1.110.2
 jsonschema==4.26.0
-
+prompt_toolkit>=3.0.40,<4
+PyYAML>=6.0,<7
 rich>=13.7.0,<15
 regex>=2024.11.6,<2027
 jieba>=0.42.1,<0.43
