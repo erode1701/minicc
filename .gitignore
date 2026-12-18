@@ -13,7 +13,6 @@ env/
 
 # Local desktop metadata and personal agent/collaboration context (not open-sourced)
 .DS_Store
-.agents/
 .codex/
 AGENTS.md
 docs/decisions/
