@@ -345,18 +345,10 @@ class ContextAssembler:
         return [h.memory for h in hits]
 
     def _skills(self, query: str, trace: ContextTrace, *, tools: tuple[BaseTool, ...] = ()) -> tuple[Skill, ...]:
+        del tools
         if self.skill_provider is None:
             return ()
-        available_tools = {t.name for t in tools} if tools else None
-        try:
-            candidates = self.skill_provider.select(
-                query,
-                agent_id=self.agent_id,
-                available_tools=available_tools,
-                limit=self.budget.max_skill_count,
-            )  # type: ignore[call-arg]
-        except TypeError:
-            candidates = self.skill_provider.select(query, agent_id=self.agent_id, limit=self.budget.max_skill_count)
+        candidates = self.skill_provider.select(query, limit=self.budget.max_skill_count)
         selected: list[Skill] = []
         details: list[dict] = []
         remaining = self.budget.max_skill_chars

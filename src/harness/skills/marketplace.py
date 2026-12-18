@@ -15,7 +15,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from src.harness.skills.ingestion import PACKAGE_MAX_BYTES, PACKAGE_MAX_FILES, RESOURCE_LIMIT, validate_rel_path
+from src.harness.skills.registry import PACKAGE_MAX_BYTES, PACKAGE_MAX_FILES, RESOURCE_LIMIT, validate_rel_path
 
 _API = "https://api.skillmd.com"
 _GITHUB_API = "https://api.github.com"
@@ -23,10 +23,11 @@ _TRUSTED_HOSTS = frozenset({"api.skillmd.com", "api.github.com", "raw.githubuser
 _ID_PART = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 _GH_OWNER_REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 _GH_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
-_MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+_MAX_RESPONSE_BYTES = 20 * 1024 * 1024
 
 JsonRequest = Callable[[str], Any]
 TextRequest = Callable[[str], str]
+BytesRequest = Callable[[str], bytes]
 
 
 @dataclass(frozen=True)
@@ -79,13 +80,18 @@ def _request_json(url: str) -> dict | list:
     return value
 
 
-def _request_text(url: str) -> str:
+def _request_bytes(url: str) -> bytes:
     _validate_trusted_https_url(url)
-    request = Request(url, headers={"Accept": "text/plain, */*", "User-Agent": "MiniCC"})
-    with build_opener(_CatalogRedirectHandler()).open(request, timeout=20) as resp:
+    request = Request(url, headers={"Accept": "*/*", "User-Agent": "MiniCC"})
+    with build_opener(_CatalogRedirectHandler()).open(request, timeout=30) as resp:
         raw = resp.read(RESOURCE_LIMIT + 1)
     if len(raw) > RESOURCE_LIMIT:
-        raise RuntimeError("Skill file exceeds 1 MB limit.")
+        raise RuntimeError(f"Skill file exceeds {RESOURCE_LIMIT // 1_000_000} MB limit.")
+    return raw
+
+
+def _request_text(url: str) -> str:
+    raw = _request_bytes(url)
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError as error:
@@ -162,9 +168,15 @@ class SkillsCatalogClient:
         *,
         request_json: JsonRequest | None = None,
         request_text: TextRequest | None = None,
+        request_bytes: BytesRequest | None = None,
     ) -> None:
         self._request_json = request_json or _request_json
-        self._request_text = request_text or _request_text
+        if request_bytes is not None:
+            self._request_bytes: BytesRequest = request_bytes
+        elif request_text is not None:
+            self._request_bytes = lambda url: request_text(url).encode("utf-8")
+        else:
+            self._request_bytes = _request_bytes
 
     def search(self, query: str, *, limit: int = 5) -> tuple[SkillSearchResult, ...]:
         if not isinstance(query, str) or len(query.strip()) < 2:
@@ -193,19 +205,19 @@ class SkillsCatalogClient:
             ))
         return tuple(results)
 
-    def fetch(self, skill_id: str) -> dict[str, str]:
+    def fetch(self, skill_id: str) -> dict[str, bytes]:
         gh_spec = parse_github_spec(skill_id)
         if gh_spec is not None:
             return self._fetch_github(*gh_spec)
         return self._fetch_skillmd(skill_id)
 
-    def _fetch_github(self, owner: str, repo: str, subpath: str, ref: str) -> dict[str, str]:
+    def _fetch_github(self, owner: str, repo: str, subpath: str, ref: str) -> dict[str, bytes]:
         encoded_path = "/".join(quote(part, safe="") for part in subpath.split("/") if part)
         base_url = f"{_GITHUB_API}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/contents"
         root_url = f"{base_url}/{encoded_path}?{urlencode({'ref': ref})}" if encoded_path else f"{base_url}?{urlencode({'ref': ref})}"
         prefix = f"{subpath.rstrip('/')}/" if subpath else ""
 
-        files: dict[str, str] = {}
+        files: dict[str, bytes] = {}
         total_bytes = 0
 
         def _walk_url(api_url: str, depth: int = 0) -> None:
@@ -238,29 +250,32 @@ class SkillsCatalogClient:
                     _walk_url(next_url, depth + 1)
                     continue
 
-                normalized = validate_rel_path(rel_path, "GitHub skill package")
+                try:
+                    normalized = validate_rel_path(rel_path, "GitHub skill package")
+                except ValueError:
+                    continue
                 if normalized in files:
                     raise RuntimeError("GitHub skill package contains duplicate file paths.")
                 if len(files) >= PACKAGE_MAX_FILES:
-                    raise RuntimeError("GitHub skill package exceeds 128 file limit.")
+                    raise RuntimeError(f"GitHub skill package exceeds {PACKAGE_MAX_FILES} file limit.")
                 download_url = entry.get("download_url")
                 if not isinstance(download_url, str) or not download_url.strip():
                     raise RuntimeError(f"GitHub file entry missing download_url: {normalized}")
                 _validate_trusted_https_url(download_url)
-                text = _retry(self._request_text, download_url)
-                if not isinstance(text, str):
-                    raise RuntimeError(f"GitHub file response is not UTF-8 text: {normalized}")
-                size = len(text.encode("utf-8"))
+                raw = _retry(self._request_bytes, download_url)
+                if not isinstance(raw, bytes):
+                    raise RuntimeError(f"GitHub file response is invalid: {normalized}")
+                size = len(raw)
                 if size > RESOURCE_LIMIT or (total_bytes := total_bytes + size) > PACKAGE_MAX_BYTES:
                     raise RuntimeError("GitHub skill package exceeds size limit.")
-                files[normalized] = text
+                files[normalized] = raw
 
         _walk_url(root_url)
         if "SKILL.md" not in files:
             raise RuntimeError("GitHub skill package is missing SKILL.md.")
         return files
 
-    def _fetch_skillmd(self, skill_id: str) -> dict[str, str]:
+    def _fetch_skillmd(self, skill_id: str) -> dict[str, bytes]:
         if not _valid_skill_id(skill_id):
             raise ValueError("Skill ID must come from a Skills catalog search result.")
         path = "/".join(quote(part, safe="") for part in skill_id.split("/"))
@@ -271,21 +286,20 @@ class SkillsCatalogClient:
         rows = bundle.get("files") if isinstance(bundle, dict) and bundle.get("slug") == skill_id else None
         if not isinstance(rows, list) or len(rows) > PACKAGE_MAX_FILES:
             raise RuntimeError("Invalid or oversized downloadable Skill package.")
-        files: dict[str, str] = {}
+        files: dict[str, bytes] = {}
         for row in rows:
             if not isinstance(row, dict) or not isinstance(row.get("path"), str) or not isinstance(row.get("content_base64"), str):
-                raise RuntimeError("Skill package files must contain inline UTF-8 text.")
+                raise RuntimeError("Skill package files must contain inline base64 payloads.")
             if row["path"] in files:
                 raise RuntimeError("Skill package contains duplicate file paths.")
             try:
                 raw = base64.b64decode(row["content_base64"], validate=True)
-                contents = raw.decode("utf-8")
-            except (ValueError, UnicodeDecodeError) as error:
-                raise RuntimeError("Skill package contains invalid base64 or non-UTF-8 content.") from error
+            except ValueError as error:
+                raise RuntimeError("Skill package contains invalid base64 content.") from error
             digest = row.get("sha256")
             if digest is not None and (not isinstance(digest, str) or hashlib.sha256(raw).hexdigest() != digest):
                 raise RuntimeError("Skill package file failed its SHA-256 check.")
-            files[row["path"]] = contents
+            files[row["path"]] = raw
         if "SKILL.md" not in files:
             raise RuntimeError("Skill package is missing SKILL.md.")
         return files

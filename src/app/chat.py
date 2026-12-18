@@ -17,7 +17,7 @@ from src.harness.context.prompt import PromptCatalog
 from src.harness.memory.manager import MemoryManager
 from src.harness.memory.remember_tool import ForgetMemoryTool, RememberMemoryTool, SearchMemoryTool
 from src.harness.orchestration.subagents.runner import DelegateSubAgentTool, SubAgentRunner
-from src.harness.skills import InstallSkillTool, LoadSkillTool, SearchSkillsTool, SkillRegistry, SkillsCatalogClient
+from src.harness.skills import InstallSkillTool, LoadSkillTool, ManageSkillTool, SearchSkillsTool, SkillRegistry, SkillsCatalogClient
 from src.harness.tools.builtins import create_builtin_registry
 from src.harness.tools.builtins.web import WebFetchTool, WebSearchTool
 from src.harness.tools.registry import ToolRegistry
@@ -82,7 +82,6 @@ def main() -> int:
             workspace,
             skills_root=root / "skills",
             state_path=root / "skills.json",
-            embedder=memory.embedder,
             feature_enabled=skill_cfg.get("enabled", True),
         )
         catalog = SkillsCatalogClient()
@@ -91,7 +90,7 @@ def main() -> int:
         if args.chat_only:
             tools.register(WebSearchTool())
             tools.register(WebFetchTool())
-        for tool in (RememberMemoryTool(memory), SearchMemoryTool(memory), ForgetMemoryTool(memory), SearchSkillsTool(catalog, skills), LoadSkillTool(skills, agent_id=agent_id), AskUserTool(), UpdatePlanTool(task_store)):
+        for tool in (RememberMemoryTool(memory), SearchMemoryTool(memory), ForgetMemoryTool(memory), SearchSkillsTool(catalog, skills), ManageSkillTool(skills), LoadSkillTool(skills), AskUserTool(), UpdatePlanTool(task_store)):
             tools.register(tool)
         if not args.chat_only:
             tools.register(InstallSkillTool(catalog, skills))

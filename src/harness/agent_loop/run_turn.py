@@ -102,13 +102,13 @@ TurnDriver = Generator[TurnPause, Any, str]
 _TOOL_APPROVAL_POLICY = (
     "启用工作区工具时，MiniCC 提供 read、write、edit、tool_search、bash、glob、grep，以及免审批的只读联网工具 web_search、web_fetch；"
     "还可通过 update_plan 管理任务计划、ask_user 向用户提问、delegate_subagent 委派子 Agent，"
-    "以及通过 search_skills、install_skill 和 load_skill 管理本机 Skill。"
+    "以及通过 search_skills、install_skill、manage_skill 和 load_skill 管理本机 Skill。"
     "创建或覆盖文件调用 write，精确修改现有文件调用 edit；命令操作调用 bash。"
-    "Default 权限模式下，write、edit、install_skill 和每一条 bash 命令会触发宿主审批；用户可显式切换本会话 Auto 模式，"
+    "Default 权限模式下，write、edit、install_skill、manage_skill(action='uninstall') 和每一条 bash 命令会触发宿主审批；用户可显式切换本会话 Auto 模式，"
     "让宿主自动批准沙箱内操作，但 allow_unsandboxed=true 的提权请求始终需要用户明确审批。"
     "不要只用文字声称正在等待批准；只有宿主实际暂停并返回审批请求后，才可以说操作正在等待用户决定。"
     "Default 模式下获批前不得声称副作用已执行，也不得绕过宿主权限策略。"
-    "仅当用户明确提出查找或安装 Skill 时，才调用 search_skills；只有用户明确要求安装时才调用 install_skill，安装后再用 load_skill 读取。"
+    "仅当用户明确提出查找、安装、卸载或启停 Skill 时，才调用 search_skills、install_skill 或 manage_skill；安装后再用 load_skill 读取。"
     "不要自动扫描其他 Agent 的本地目录，也不要自动执行已安装 Skill 中的脚本。"
     "memory_remember 按工具说明自动记录有长期价值的信息；memory_search 用于自动召回之外的定向查询。普通闲聊不要写入记忆。"
 )

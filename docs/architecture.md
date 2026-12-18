@@ -43,7 +43,7 @@ MiniCC/
 │   │   ├── context/                 # ContextBudget、ContextAssembler 与 PromptCatalog (3 文件)
 │   │   ├── memory/                  # MemoryStore、MemoryManager 与 remember/search 工具 (4 文件)
 │   │   ├── retrieval/lexical.py     # Memory 与 Skill 共享静默 jieba 分词、BM25 与向量融合
-│   │   ├── skills/                  # Skill 平台化 V2：注册表/四级漏斗/入库/SemVer快照/多源安装/工具 (6 文件)
+│   │   ├── skills/                  # Slim Skill 模块：扫描/BM25 精准检索/启停/安装卸载/按需加载 (4 文件)
 │   │   ├── tools/                   # BaseTool/ApprovalSpec、ToolRegistry、ToolExecutor 与 9 内置工具 (12 文件)
 │   │   ├── permission/              # Workspace dir_fd 隔离、敏感路径拦截与原子交换 (2 文件)
 │   │   └── orchestration/subagents/ # 四角色上下文隔离 SubAgentRunner 与委派工具 (1 文件)
