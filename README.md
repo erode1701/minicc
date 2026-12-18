@@ -1,15 +1,44 @@
-# MiniCC
+# MiniCC Harness
 
-MiniCC 是通用 Agent Harness。现阶段用学校和个人项目中的真实任务验证交付质量、用户介入次数和总 Token。详见[项目目标](docs/goal.md)与[架构和代码目录](docs/architecture.md)。
+MiniCC 是一个基于 Python 五层单向架构（`app -> client -> runtime -> harness -> adapters`）的通用 CLI Agent Harness，聚焦真实任务下的交付质量、用户介入次数与总 Token 效率。
 
-安装 [Python 依赖](requirements.txt) 并配置 `DEEPSEEK_API_KEY` 后，通过 `.venv/bin/python -B -m src.app.chat` 开始多轮对话。模型在 [models.json](models.json) 中注册，选用与会话恢复见 [Agent Loop 与会话契约](docs/contracts/agent-loop-session.md)；工作区工具、沙箱与审批边界见 [工具、工作区与沙箱契约](docs/contracts/tools-workspace-sandbox.md)。
+## 快速开始
 
-## 文档与评测导航
+```bash
+# 1. 安装依赖（建议使用项目虚拟环境 .venv）
+.venv/bin/pip install -r requirements.txt
 
-仓库聚焦核心代码、模块契约与自动化评测：
+# 2. 配置模型 API Key（默认模型与 MCP 配置见 models.json）
+export DEEPSEEK_API_KEY="your-api-key"
 
-- [系统架构与目录拓扑](docs/architecture.md)
-- [项目目标](docs/goal.md)
-- [模块契约总索引](docs/contracts/README.md)
-- [仓库门禁与评测体系](docs/contracts/repo-verification-evals.md)
-- [评测入口说明](evals/README.md)
+# 3. 启动终端多轮对话
+.venv/bin/python -B -m src.app.chat
+```
+
+常用验证：
+
+```bash
+# 运行五合一仓库门禁（死链 / 五层依赖 / 评测引用 / 全量单测 / 离线黄金评测）
+.venv/bin/python scripts/verify_repo.py
+```
+
+## 目录概览
+
+```text
+minicc-harness/
+├── src/                # 五层核心源码（app / client / runtime / harness / adapters）
+├── tests/              # 单元测试与边界回归套件
+├── evals/              # 离线黄金评测、Skill V2 与 L1-L4 Tool 专项评测
+├── scripts/            # 仓库机械门禁脚本（verify_repo.py）
+├── docs/               # 架构拓扑、规范目录（rules/）与预留子系统目录（subsystems/）
+├── tasks/              # 当前活跃任务的 Spec 与执行方案（完成后择优归档至 .agents/notes/）
+└── .agents/            # 项目级 Skills（skills/）与架构决策记录（notes/）
+```
+
+## 文档与入口导航
+
+- [系统架构与代码拓扑](docs/architecture.md)
+- [文档分层与写作标准](docs/AGENTS.md)
+- [工程规范（编码 / Review 防线 / Git）](docs/rules/README.md)
+- [架构决策记录（Agent Notes）](.agents/notes/README.md)
+- [模型与 MCP 配置](models.json) · [Python 依赖](requirements.txt)

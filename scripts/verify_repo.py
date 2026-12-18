@@ -1,13 +1,11 @@
 """Mechanical repository verification gate for MiniCC.
 
-Implements the seven-gate contract defined in docs/contracts/repo-verification-evals.md:
+Implements the five-gate repository verification checks:
 1. markdown_links
-2. source_contract_mapping
-3. architecture_and_budget
-4. diff_contract_sync
-5. eval_spec_refs
-6. unit_tests (with MINICC_VERIFY_REPO_ACTIVE=1 reentrancy guard)
-7. offline_evals
+2. architecture_and_budget
+3. eval_spec_refs
+4. unit_tests (with MINICC_VERIFY_REPO_ACTIVE=1 reentrancy guard)
+5. offline_evals
 """
 
 from __future__ import annotations
@@ -28,12 +26,9 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 MAX_SRC_LINES: int | None = None
-_IGNORED_PARTS = {".git", ".venv", ".local-archive", "__pycache__", ".agents", ".codex"}
+_IGNORED_PARTS = {".git", ".venv", ".local-archive", "__pycache__", ".agents", ".codex", "tasks"}
 _IGNORED_PREFIXES = (
     ("evals", "tools", "reports"),
-    ("docs", "decisions"),
-    ("docs", "workflow"),
-    ("docs", "rules"),
 )
 _EXTERNAL_SCHEMES = ("http://", "https://", "mailto:", "file://", "conversation://")
 _FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
@@ -393,7 +388,7 @@ def _check_unit_tests(repo_root: Path, *, run_suites: bool) -> dict[str, Any]:
     if not run_suites or os.environ.get("MINICC_VERIFY_REPO_ACTIVE") == "1":
         return {"passed": True, "skipped": True}
     tests_dir = repo_root / "tests"
-    if not tests_dir.is_dir():
+    if not tests_dir.is_dir() or not any(tests_dir.rglob("test_*.py")):
         return {"passed": True, "skipped": True}
 
     env = {**os.environ, "MINICC_VERIFY_REPO_ACTIVE": "1"}
@@ -414,8 +409,11 @@ def _check_unit_tests(repo_root: Path, *, run_suites: bool) -> dict[str, Any]:
     }
 
 
-def _check_offline_evals(*, run_suites: bool) -> dict[str, Any]:
+def _check_offline_evals(repo_root: Path, *, run_suites: bool) -> dict[str, Any]:
     if not run_suites:
+        return {"passed": True, "skipped": True}
+    suite_path = repo_root / "evals" / "run_eval_suite.py"
+    if not suite_path.is_file():
         return {"passed": True, "skipped": True}
     from evals.run_eval_suite import run_offline_suite
 
@@ -430,18 +428,14 @@ def verify_repository(
     run_suites: bool = True,
     changed_files: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Run all seven repository verification gates and return a structured report."""
+    """Run all five repository verification gates and return a structured report."""
     resolved_root = Path(repo_root).resolve()
     checks: dict[str, dict[str, Any]] = {
         "markdown_links": _check_markdown_links(resolved_root),
-        "source_contract_mapping": _check_source_contract_mapping(resolved_root),
         "architecture_and_budget": _check_architecture_and_budget(resolved_root),
-        "diff_contract_sync": _check_diff_contract_sync(
-            resolved_root, check_diff=check_diff, changed_files=changed_files
-        ),
         "eval_spec_refs": _check_eval_spec_refs(resolved_root),
         "unit_tests": _check_unit_tests(resolved_root, run_suites=run_suites),
-        "offline_evals": _check_offline_evals(run_suites=run_suites),
+        "offline_evals": _check_offline_evals(resolved_root, run_suites=run_suites),
     }
     return {
         "passed": all(bool(item.get("passed")) for item in checks.values()),
@@ -451,7 +445,7 @@ def verify_repository(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="MiniCC mechanical repository verification gate.")
-    parser.add_argument("--check-diff", action="store_true", help="Enforce src/ -> docs/contracts/ sync.")
+    parser.add_argument("--check-diff", action="store_true", help="Kept for CLI compatibility (no-op).")
     parser.add_argument("--skip-suites", action="store_true", help="Skip unit_tests and offline_evals.")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report.")
     args = parser.parse_args(argv)

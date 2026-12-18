@@ -1,10 +1,10 @@
 # MiniCC 系统架构、代码拓扑与依赖边界
 
-长期产品目标与验收标准见 [项目目标](goal.md)，各子系统二合一权威规格与源码映射见 [模块契约总索引](contracts/README.md)。
+文档分层归属见 [docs/AGENTS.md](AGENTS.md)，工程规范与 Review 防线见 [docs/rules/](rules/README.md)。
 
 ## 一、运行形态与五层单向架构
 
-MiniCC 采用本地五层单向架构（`app` -> `client` -> `runtime` -> `harness` -> `adapters`），共 **41 个核心 Python 源码模块**（由 AST 静态门禁保证零跨层违规与 100% 契约映射）：
+MiniCC 采用本地五层单向架构（`app` -> `client` -> `runtime` -> `harness` -> `adapters`），共 **41 个核心 Python 源码模块**（由 `scripts/verify_repo.py` AST 静态门禁保证零跨层违规）：
 
 ```mermaid
 flowchart TD
@@ -59,11 +59,12 @@ MiniCC/
 │   ├── skills/                      # Skill 平台化 V2 五维离线专项评测（规模/检索/安全/版本/开源兼容）
 │   └── tools/                       # L1-L4 用例定义、Runner、三格式报告渲染器与 CLI
 ├── scripts/
-│   └── verify_repo.py               # 七合一仓库机械门禁（死链/映射/AST依赖/体量统计/Diff/单测/评测）
+│   └── verify_repo.py               # 五合一仓库机械门禁（死链/AST依赖/评测引用/单测/离线评测）
 ├── docs/
-│   ├── goal.md                      # 长期目标与用户体验验收标准
+│   ├── AGENTS.md                    # docs/ 分层归属总纲与写作红线
 │   ├── architecture.md              # 本文件：五层拓扑、跨层依赖矩阵与仓库门禁说明
-│   └── contracts/                   # 单一事实源：二合一模块契约（上半区 Spec + 下半区源码映射）
+│   ├── rules/                       # 编码规范、Review 防线与 Git/文档卫生
+│   └── subsystems/                  # 子系统详细设计目录（预留留空）
 └── .github/workflows/tool-eval.yml  # GitHub Actions 双阶段（离线 L1-L2 + DeepSeek L1-L4）CI
 ```
 
@@ -81,14 +82,4 @@ MiniCC/
 
 ## 四、仓库机械门禁与测试闭环
 
-每次核心改动均通过一键硬门禁 `scripts/verify_repo.py --check-diff` 自动校验：零死链、41/41 源码契约映射、五层 AST 跨层依赖零违规、Diff 契约同步、`evals` 规格引用有效、全量单测与 6 大离线黄金评测 100% 通过。
-
-## 模块文档
-
-原分离的 `docs/specs/` 与 `docs/modules/` 已统一合并升级为单一事实源 [模块契约目录（`docs/contracts/`）](contracts/README.md)：
-- [Agent Loop、会话模式、HITL 与持久化存储契约](contracts/agent-loop-session.md)
-- [工具系统、工作区边界、OS 沙箱与 MCP 契约](contracts/tools-workspace-sandbox.md)
-- [长期记忆、上下文装配与混合检索契约](contracts/memory-context.md)
-- [技能系统与子智能体编排契约](contracts/skills-subagents.md)
-- [终端交互客户端与应用装配入口契约](contracts/terminal-client.md)
-- [仓库机械门禁与双轨评测体系契约](contracts/repo-verification-evals.md)
+每次核心改动均通过一键硬门禁 `.venv/bin/python scripts/verify_repo.py` 自动校验：全仓零死链、五层 AST 跨层依赖零违规、`evals` 规格引用有效、全量单测与 6 大离线黄金评测 100% 通过。
