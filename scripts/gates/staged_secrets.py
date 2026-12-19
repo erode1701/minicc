@@ -16,7 +16,7 @@ _SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("github_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
     ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
-    ("local_home_path", re.compile(r"/Users/jiqing/")),
+    ("local_home_path", re.compile(r"/Users/[A-Za-z0-9._-]+/")),
 ]
 
 _TASKS_REF_RE = re.compile(r"\btasks/")
