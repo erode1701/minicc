@@ -40,8 +40,8 @@ def _resolve_models_config() -> Path:
     if env_path:
         return Path(env_path).expanduser()
     candidates = (
-        Path(__file__).resolve().parents[2] / "models.json",
         Path.home() / ".minicc" / "models.json",
+        Path(__file__).resolve().parents[2] / "models.json",
         Path(__file__).resolve().parents[2] / "models.example.json",
         Path(__file__).resolve().parent / "models.default.json",
     )
@@ -86,7 +86,12 @@ def main() -> int:
             feature_enabled=skill_cfg.get("enabled", True),
         )
         catalog = SkillsCatalogClient()
-        tools = ToolRegistry() if args.chat_only else create_builtin_registry(workspace)
+        readonly_roots = (
+            project_dir / "tool-outputs",
+            root / "skills",
+            Path.home() / ".agents" / "skills",
+        )
+        tools = ToolRegistry() if args.chat_only else create_builtin_registry(workspace, readonly_roots=readonly_roots)
         tools.bind_state_path(root / "tools.json")
         if args.chat_only:
             tools.register(WebSearchTool())
@@ -137,6 +142,7 @@ def main() -> int:
             skill_registry=skills,
             tool_registry=tools,
             mcp_manager=mcp_manager,
+            models_config_path=config_path,
         )
     finally:
         if mcp_manager is not None:

@@ -141,5 +141,13 @@ def _run_bash(
     if truncated:
         raise ToolFailure("BASH_OUTPUT_LIMIT", text + "\n[输出超过 256 KiB，进程组已停止。]")
     if process.returncode:
-        raise ToolFailure(f"BASH_EXIT_{process.returncode}", f"Bash 退出码：{process.returncode}" + (f"\n{text}" if text else ""))
+        msg = f"Bash 退出码：{process.returncode}" + (f"\n{text}" if text else "")
+        if not unsandboxed and sandbox_available():
+            lowered = text.lower()
+            if any(marker in lowered for marker in ("operation not permitted", "permission denied", "read-only file system", "not permitted")):
+                msg += (
+                    "\n[提示] 当前命令运行在 macOS Seatbelt 沙箱内，上述错误可能由沙箱拦截工作区外写入或网络访问导致。"
+                    "如确需访问工作区外路径或监听/访问网络，请重试并设置 allow_unsandboxed=true（将触发用户显式审批）。"
+                )
+        raise ToolFailure(f"BASH_EXIT_{process.returncode}", msg)
     return text or "命令执行成功，没有输出。"

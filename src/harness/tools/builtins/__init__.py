@@ -14,8 +14,13 @@ from src.harness.tools.builtins.write import WriteTool
 from src.harness.tools.registry import ToolRegistry
 
 
-def create_builtin_registry(root: Path, *, use_sandbox: bool = True) -> ToolRegistry:
-    workspace = Workspace(root)
+def create_builtin_registry(
+    root: Path,
+    *,
+    use_sandbox: bool = True,
+    readonly_roots: tuple[Path, ...] = (),
+) -> ToolRegistry:
+    workspace = Workspace(root, readonly_roots=readonly_roots)
     registry = ToolRegistry()
     for tool in (ReadTool(workspace), WriteTool(workspace), EditTool(workspace)):
         registry.register(tool)

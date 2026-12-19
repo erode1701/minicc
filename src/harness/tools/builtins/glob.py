@@ -29,8 +29,17 @@ class GlobTool(BaseTool):
             raise ToolFailure("INVALID_PATTERN", "glob 只能匹配工作区内的相对路径。")
         base = arguments.get("path", ".")
         try:
-            base_parts = self.workspace.parts(base, allow_root=True)
-            results = [c for c in self.workspace.files(base, checkpoint) if glob_matches(c, base_parts, pattern)]
+            ro_target = self.workspace.resolve_readonly(base)
+            if ro_target is not None:
+                ro_root = next(r for r in self.workspace.readonly_roots if ro_target.is_relative_to(r))
+                results = []
+                for entry in self.workspace.iter_readonly_files(ro_target, ro_root, checkpoint):
+                    rel = entry.relative_to(ro_target).as_posix()
+                    if glob_matches(rel, (), pattern):
+                        results.append(str(entry))
+            else:
+                base_parts = self.workspace.parts(base, allow_root=True)
+                results = [c for c in self.workspace.files(base, checkpoint) if glob_matches(c, base_parts, pattern)]
         except WorkspaceError as error:
             raise ToolFailure(error.code, str(error)) from error
         if not results:

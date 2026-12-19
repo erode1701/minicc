@@ -35,16 +35,31 @@ class GrepTool(BaseTool):
         if glob_pat and (glob_pat.startswith("/") or ".." in glob_pat.replace("\\", "/").split("/")):
             raise ToolFailure("INVALID_PATTERN", "glob 只能匹配工作区内的相对路径。")
         try:
-            base_parts = self.workspace.parts(base, allow_root=True)
-            candidates = [base] if (base != "." and self.workspace.is_file(base)) else list(self.workspace.files(base, checkpoint))
+            ro_target = self.workspace.resolve_readonly(base)
+            if ro_target is not None:
+                ro_root = next(r for r in self.workspace.readonly_roots if ro_target.is_relative_to(r))
+                candidates: list[tuple[str, object]] = (
+                    [(str(ro_target), ro_target)]
+                    if ro_target.is_file()
+                    else [(str(e), e) for e in self.workspace.iter_readonly_files(ro_target, ro_root, checkpoint)]
+                )
+                base_parts: tuple[str, ...] = ()
+            else:
+                base_parts = self.workspace.parts(base, allow_root=True)
+                ws_candidates = [base] if (base != "." and self.workspace.is_file(base)) else list(self.workspace.files(base, checkpoint))
+                candidates = [(p, None) for p in ws_candidates]
             matches: list[str] = []
             scanned_bytes = total_chars = 0
-            for path in candidates:
+            for path, ro_path in candidates:
                 checkpoint()
                 if glob_pat and not glob_matches(path, base_parts, glob_pat):
                     continue
                 try:
-                    text = self.workspace.snapshot(path).text
+                    text = (
+                        self.workspace.snapshot_path(ro_path, path).text  # type: ignore[arg-type]
+                        if ro_path is not None
+                        else self.workspace.snapshot(path).text
+                    )
                 except WorkspaceError as error:
                     if error.code in {"NOT_TEXT", "TOO_LARGE"}:
                         continue

@@ -116,6 +116,17 @@ class ChatSession:
     def session_id(self) -> str:
         return self._session_id
 
+    def recent_display_messages(self, limit: int = 12) -> list[tuple[str, str]]:
+        """Return recent visible (role, content) pairs for restoring the TUI transcript on reopen."""
+        items: list[tuple[str, str]] = []
+        for record in self._history:
+            for message in record.messages:
+                role = message.get("role")
+                content = message.get("content")
+                if role in {"user", "assistant"} and isinstance(content, str) and content.strip():
+                    items.append((role, content))
+        return items[-max(0, limit) :]
+
     @property
     def trace_path(self) -> Path | None:
         return self._trace_logger.trace_path if self._trace_logger is not None else None

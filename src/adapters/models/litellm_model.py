@@ -34,6 +34,52 @@ def _wire_message(message: Message) -> dict:
     return wire
 
 
+def _expand_provider_models(raw_models: dict) -> dict:
+    """Expand optional per-provider `models` lists into selectable aliases while keeping full compatibility."""
+    expanded: dict[str, dict] = {}
+    for alias, entry in raw_models.items():
+        if not isinstance(entry, dict):
+            expanded[alias] = entry
+            continue
+        variants = entry.get("models")
+        if not isinstance(variants, list) or not variants:
+            expanded[alias] = entry
+            continue
+        base = {k: v for k, v in entry.items() if k != "models"}
+        primary_route = base.get("model") if isinstance(base.get("model"), str) else None
+        if primary_route:
+            expanded[alias] = dict(base)
+        for idx, item in enumerate(variants):
+            if isinstance(item, str) and item.strip():
+                route = item.strip()
+                custom_alias = None
+                custom_label = None
+            elif isinstance(item, dict) and isinstance(item.get("model"), str) and item["model"].strip():
+                route = item["model"].strip()
+                custom_alias = item.get("alias").strip() if isinstance(item.get("alias"), str) and item["alias"].strip() else None
+                custom_label = item.get("label").strip() if isinstance(item.get("label"), str) and item["label"].strip() else None
+            else:
+                raise ValueError(f"模型配置 {alias}.models[{idx}] 无效，应为模型名字符串或包含 model 的对象。")
+            if primary_route is None and idx == 0:
+                primary_route = route
+                item_alias = alias
+            elif route == primary_route:
+                item_alias = alias
+            else:
+                short_name = route.partition("/")[2] or route
+                item_alias = custom_alias or f"{alias}:{short_name}"
+            merged = dict(base)
+            merged["model"] = route
+            if custom_label:
+                merged["provider_label"] = custom_label
+            if isinstance(item, dict) and isinstance(item.get("extra_body"), dict):
+                merged["extra_body"] = {**merged.get("extra_body", {}), **item["extra_body"]}
+            if isinstance(item, dict) and isinstance(item.get("context_budget"), dict):
+                merged["context_budget"] = {**merged.get("context_budget", {}), **item["context_budget"]}
+            expanded[item_alias] = merged
+    return expanded
+
+
 def load_model_config(config_path: Path) -> dict:
     config = json.loads(config_path.read_text(encoding="utf-8"))
     if not isinstance(config, dict) or not isinstance(config.get("models"), dict):
@@ -43,6 +89,7 @@ def load_model_config(config_path: Path) -> dict:
     for alias, entry in config["models"].items():
         if isinstance(entry, dict) and entry.get("context_budget") is not None and not isinstance(entry["context_budget"], dict):
             raise ValueError(f"模型 {alias} 的 context_budget 配置必须是对象。")
+    config["models"] = _expand_provider_models(config["models"])
     return config
 
 

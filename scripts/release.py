@@ -105,6 +105,9 @@ def _write_launcher(release_dir: Path, commit: str, dirty: bool) -> Path:
         "done\n"
         'SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"\n'
         f'export MINICC_BUILD_COMMIT="{commit_label}"\n'
+        f'if [ -z "${{MINICC_MODELS_CONFIG:-}}" ] && [ ! -f "$HOME/.minicc/models.json" ] && [ -f "{REPO_ROOT / "models.json"}" ]; then\n'
+        f'  export MINICC_MODELS_CONFIG="{REPO_ROOT / "models.json"}"\n'
+        'fi\n'
         'exec "$SCRIPT_DIR/venv/bin/minicc" "$@"\n'
     )
     launcher.write_text(content, encoding="utf-8")

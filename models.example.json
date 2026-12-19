@@ -18,12 +18,21 @@
   "models": {
     "deepseek-chat": {
       "model": "deepseek/deepseek-chat",
+      "models": [
+        "deepseek/deepseek-chat",
+        "deepseek/deepseek-reasoner"
+      ],
       "provider_label": "DeepSeek",
       "api_key_env": "DEEPSEEK_API_KEY",
       "api_base_env": "DEEPSEEK_BASE_URL"
     },
     "glm": {
       "model": "bigmodel/glm-4-plus",
+      "models": [
+        "bigmodel/glm-4-plus",
+        "bigmodel/glm-4-air",
+        "bigmodel/glm-4-flash"
+      ],
       "provider_label": "智谱 GLM",
       "api_key_env": "GLM_API_KEY",
       "api_base_env": "GLM_BASE_URL"

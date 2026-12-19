@@ -3,9 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
+import shutil
 import sys
 from typing import Any
+
+try:
+    import termios
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    termios = None  # type: ignore[assignment]
 
 from prompt_toolkit.application import Application
 from prompt_toolkit.application.current import get_app
@@ -17,29 +24,30 @@ from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.mouse_events import MouseEvent, MouseEventType
 from prompt_toolkit.shortcuts import prompt as pt_prompt
 from prompt_toolkit.styles import Style
+from prompt_toolkit.utils import get_cwidth
 
 TUI_STYLE = Style.from_dict({
-    "frame.border": "#3b82f6", "title": "bold #38bdf8", "subtitle": "#94a3b8", "cursor": "bold #38bdf8",
-    "item": "#e2e8f0", "item.selected": "bold #0f172a bg:#38bdf8",
-    "badge.on": "bold #22c55e", "badge.on.selected": "bold #052e16 bg:#38bdf8",
-    "badge.off": "#64748b", "badge.off.selected": "#1e293b bg:#38bdf8",
-    "badge.tag": "#a78bfa", "badge.tag.selected": "bold #1e1b4b bg:#38bdf8",
-    "meta": "#94a3b8", "meta.selected": "#0f172a bg:#38bdf8",
-    "footer": "#94a3b8", "footer.key": "bold #38bdf8", "status": "bold #f59e0b",
-    "completion-menu.completion": "bg:#1e293b #e2e8f0",
-    "completion-menu.completion.current": "bg:#38bdf8 #0f172a bold",
-    "completion-menu.meta.completion": "bg:#1e293b #94a3b8",
-    "completion-menu.meta.completion.current": "bg:#38bdf8 #0f172a",
-    "prompt.box": "#475569", "prompt.arrow": "bold #38bdf8",
-    "bottom-toolbar": "bg:#0f172a #cbd5e1",
-    "toolbar.perm.default": "bg:#0f172a bold #38bdf8",
-    "toolbar.perm.auto": "bg:#0f172a bold #22c55e",
-    "toolbar.mode.normal": "bg:#0f172a #94a3b8",
-    "toolbar.mode.plan": "bg:#0f172a bold #a78bfa",
-    "toolbar.mode.goal": "bg:#0f172a bold #f59e0b",
-    "toolbar.model": "bg:#0f172a bold #e2e8f0",
-    "toolbar.tools": "bg:#0f172a #94a3b8",
-    "toolbar.sep": "bg:#0f172a #475569",
+    "frame.border": "#525252", "title": "bold #e5e5e5", "subtitle": "#737373", "cursor": "bold #e5e5e5",
+    "item": "#d4d4d4", "item.selected": "bold #ffffff bg:#333333",
+    "badge.on": "#d4d4d4", "badge.on.selected": "bold #ffffff bg:#333333",
+    "badge.off": "#737373", "badge.off.selected": "#a3a3a3 bg:#333333",
+    "badge.tag": "#93c5fd", "badge.tag.selected": "bold #bfdbfe bg:#333333",
+    "meta": "#737373", "meta.selected": "#d4d4d4 bg:#333333",
+    "footer": "#737373", "footer.key": "#d4d4d4", "status": "#d4d4d4",
+    "completion-menu.completion": "bg:#1f1f1f #d4d4d4",
+    "completion-menu.completion.current": "bg:#333333 #ffffff bold",
+    "completion-menu.meta.completion": "bg:#1f1f1f #737373",
+    "completion-menu.meta.completion.current": "bg:#333333 #e5e5e5",
+    "prompt.box": "#404040", "prompt.arrow": "#d4d4d4",
+    "bottom-toolbar": "noreverse #a3a3a3",
+    "toolbar.perm.default": "noreverse #a3a3a3",
+    "toolbar.perm.auto": "noreverse #d97706",
+    "toolbar.mode.normal": "noreverse #737373",
+    "toolbar.mode.plan": "noreverse #a3a3a3",
+    "toolbar.mode.goal": "noreverse #d97706",
+    "toolbar.model": "noreverse #a3a3a3",
+    "toolbar.tools": "noreverse #737373",
+    "toolbar.sep": "noreverse #525252",
 })
 
 SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
@@ -92,8 +100,98 @@ class MenuOutcome:
     item: MenuItem | None
 
 
+def _wrap_cwidth(text: str, max_width: int) -> list[str]:
+    if max_width <= 4:
+        return [text]
+    lines: list[str] = []
+    for raw_line in text.splitlines() or [""]:
+        if not raw_line:
+            lines.append("")
+            continue
+        cur: list[str] = []
+        cur_w = 0
+        for ch in raw_line:
+            cw = max(0, get_cwidth(ch))
+            if cur and cur_w + cw > max_width:
+                lines.append("".join(cur))
+                cur = [ch]
+                cur_w = cw
+            else:
+                cur.append(ch)
+                cur_w += cw
+        lines.append("".join(cur))
+    return lines
+
+
+def _menu_box_width() -> int:
+    return max(48, shutil.get_terminal_size((80, 24)).columns - 1)
+
+
+def _render_top_border(title: str, subtitle: str, width: int) -> StyleAndTextTuples:
+    prefix = "╭─ "
+    head_text = f"{title} · {subtitle}" if subtitle else title
+    used = get_cwidth(prefix) + get_cwidth(head_text) + 2  # trailing " ╮"
+    fill = max(1, width - used)
+    frags: StyleAndTextTuples = [("class:frame.border", prefix), ("class:title", title)]
+    if subtitle:
+        frags.append(("class:subtitle", f" · {subtitle}"))
+    frags.append(("class:frame.border", f" {'─' * fill}╮\n"))
+    return frags
+
+
+def _render_bottom_border(width: int, footer_hints: tuple[tuple[str, str], ...] | None = None) -> StyleAndTextTuples:
+    if not footer_hints:
+        return [("class:frame.border", f"╰{'─' * max(2, width - 2)}╯")]
+    hint_text = " · ".join(f"{k} {desc}" for k, desc in footer_hints)
+    used = get_cwidth("╰─ ") + get_cwidth(hint_text) + 2  # trailing " ╯"
+    fill = max(1, width - used)
+    frags: StyleAndTextTuples = [("class:frame.border", "╰─ ")]
+    for idx, (k, desc) in enumerate(footer_hints):
+        if idx > 0:
+            frags.append(("class:footer", " · "))
+        frags.extend([("class:footer.key", k), ("class:footer", f" {desc}")])
+    frags.append(("class:frame.border", f" {'─' * fill}╯"))
+    return frags
+
+
 def is_interactive_tty() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+@contextmanager
+def disable_tty_vdiscard(stream=None):
+    """Temporarily disable POSIX VDISCARD (Ctrl+O) so macOS TTY does not swallow it."""
+    target = stream if stream is not None else sys.stdin
+    if termios is None or not hasattr(target, "isatty") or not target.isatty():
+        yield
+        return
+    try:
+        fd = target.fileno()
+        attrs = termios.tcgetattr(fd)
+    except (OSError, ValueError, termios.error):
+        yield
+        return
+    cc = attrs[6]
+    vdiscard = getattr(termios, "VDISCARD", None)
+    if vdiscard is None or vdiscard >= len(cc) or cc[vdiscard] == b"\x00":
+        yield
+        return
+    updated = list(attrs)
+    updated_cc = list(cc)
+    updated_cc[vdiscard] = b"\x00"
+    updated[6] = updated_cc
+    try:
+        termios.tcsetattr(fd, termios.TCSADRAIN, updated)
+    except (OSError, termios.error):
+        yield
+        return
+    try:
+        yield
+    finally:
+        try:
+            termios.tcsetattr(fd, termios.TCSADRAIN, attrs)
+        except (OSError, termios.error):
+            pass
 
 
 def transient_input(prompt_label: str, default: str = "") -> str:
@@ -166,15 +264,36 @@ def run_interactive_menu(
         return _handle
 
     def render() -> StyleAndTextTuples:
-        fragments: StyleAndTextTuples = [("class:frame.border", "╭─ "), ("class:title", title)]
-        if subtitle:
-            fragments.append(("class:subtitle", f" · {subtitle}"))
-        fragments.append(("class:frame.border", " ─╮\n"))
+        width = _menu_box_width()
+        inner_w = max(8, width - 4)
+        fragments: StyleAndTextTuples = _render_top_border(title, subtitle, width)
 
         if detail_text:
-            fragments.extend(("class:item", f"  {line}\n") for line in detail_text.splitlines()[:24])
-            fragments.append(("class:status", "  ✦ 按任意键返回列表，或按 Esc/q 退出\n"))
-            fragments.append(("class:frame.border", "╰────────────────────────────────────────╯"))
+            wrapped = _wrap_cwidth(detail_text, inner_w)
+            shown = wrapped[:28]
+            for line in shown:
+                pad = max(0, inner_w - get_cwidth(line))
+                fragments.extend([
+                    ("class:frame.border", "│ "),
+                    ("class:item", f"{line}{' ' * pad}"),
+                    ("class:frame.border", " │\n"),
+                ])
+            if len(wrapped) > len(shown):
+                more = f"…（共 {len(wrapped)} 行，已截断显示前 {len(shown)} 行）"
+                pad = max(0, inner_w - get_cwidth(more))
+                fragments.extend([
+                    ("class:frame.border", "│ "),
+                    ("class:meta", f"{more}{' ' * pad}"),
+                    ("class:frame.border", " │\n"),
+                ])
+            tip = "✦ 按任意键返回列表，或按 Esc/q 退出"
+            tip_pad = max(0, inner_w - get_cwidth(tip))
+            fragments.extend([
+                ("class:frame.border", "│ "),
+                ("class:status", f"{tip}{' ' * tip_pad}"),
+                ("class:frame.border", " │\n"),
+            ])
+            fragments.extend(_render_bottom_border(width))
             return fragments
 
         if not items:
@@ -196,12 +315,7 @@ def run_interactive_menu(
 
         if status_message:
             fragments.append(("class:status", f"  ✦ {status_message}\n"))
-        fragments.append(("class:frame.border", "╰─ "))
-        for idx, (k, desc) in enumerate(footer_hints):
-            if idx > 0:
-                fragments.append(("class:footer", " · "))
-            fragments.extend([("class:footer.key", k), ("class:footer", f" {desc}")])
-        fragments.append(("class:frame.border", " ─╯"))
+        fragments.extend(_render_bottom_border(width, footer_hints))
         return fragments
 
     kb = KeyBindings()
@@ -244,4 +358,5 @@ def run_interactive_menu(
         input=input_stream,
         output=output_stream,
     )
-    return app.run()
+    with disable_tty_vdiscard():
+        return app.run()
