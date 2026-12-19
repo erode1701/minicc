@@ -18,7 +18,6 @@ AGENTS.md
 models.json
 docs/decisions/
 docs/workflow/
-docs/rules/
 .local-archive/
 
 # Generated evaluation reports
