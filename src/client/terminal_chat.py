@@ -15,6 +15,7 @@ import shutil
 import sys
 import threading
 import time
+import webbrowser
 
 from prompt_toolkit.application import Application, get_app_or_none
 from prompt_toolkit.buffer import Buffer
@@ -40,32 +41,33 @@ from rich.live import Live
 from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.syntax import Syntax
+from rich.table import Table
 from rich.text import Text
 from rich.theme import Theme
 
-# Claude Code calm palette: neutral whites/grays, one soft blue accent for code/links, amber only for warnings/auto.
+# Claude Code palette: gold headings/bold for instant scanability, soft blue code/links, dim chrome.
 CLAUDE_CODE_THEME = Theme({
     "markdown.text": "#e5e5e5",
     "markdown.paragraph": "#e5e5e5",
-    "markdown.h1": "bold #ffffff",
-    "markdown.h2": "bold #ffffff",
-    "markdown.h3": "bold #f5f5f5",
-    "markdown.h4": "bold #e5e5e5",
-    "markdown.h5": "bold #d4d4d4",
+    "markdown.h1": "bold #e5c07b",
+    "markdown.h2": "bold #e5c07b",
+    "markdown.h3": "bold #d7af5f",
+    "markdown.h4": "bold #d7af5f",
+    "markdown.h5": "bold #c8a86b",
     "markdown.h6": "bold #a3a3a3",
     "markdown.h1.border": "#404040",
-    "markdown.strong": "bold #ffffff",
+    "markdown.strong": "bold #e5c07b",
     "markdown.em": "italic #d4d4d4",
-    "markdown.code": "#93c5fd",
+    "markdown.code": "#87afff",
     "markdown.code_block": "#d4d4d4",
     "markdown.block_quote": "#a3a3a3",
     "markdown.item": "#d4d4d4",
     "markdown.item.bullet": "#737373",
     "markdown.item.number": "#737373",
-    "markdown.link": "#93c5fd underline",
+    "markdown.link": "#87afff underline",
     "markdown.link_url": "#737373 underline",
     "markdown.hr": "#404040",
-    "table.header": "bold #f5f5f5",
+    "table.header": "bold #e5c07b",
     "table.cell": "#d4d4d4",
     "table.border": "#404040",
 })
@@ -161,19 +163,11 @@ _MINICC_LOGO_LINES: tuple[str, ...] = (
 
 
 def _format_trace_display(path: Path) -> str:
-    """Abbreviate long trace paths visually while keeping the full URI clickable in Rich terminals."""
+    """Display the full trace path so users can read it clearly or Option-drag copy it."""
     raw = str(path)
     home = str(Path.home())
-    short = f"~{raw[len(home):]}" if raw.startswith(home + "/") else raw
-    parts = short.split("/")
-    if len(parts) >= 4 and "projects" in parts:
-        idx = parts.index("projects")
-        if idx + 1 < len(parts) and len(parts[idx + 1]) > 12:
-            parts[idx + 1] = f"{parts[idx + 1][:8]}…"
-            short = "/".join(parts)
-    elif len(short) > 64 and len(parts) > 3:
-        short = f"{parts[0]}/…/{parts[-2]}/{parts[-1]}"
-    return f"[link=file://{raw}]{short}[/link]"
+    display = f"~{raw[len(home):]}" if raw.startswith(home + "/") else raw
+    return display
 
 
 def _format_workspace_display(path: Path) -> str:
@@ -236,6 +230,7 @@ class _TranscriptBuffer:
         self._cache_key: tuple[int, int, bool] | None = None
         self._cache_lines: list[list[tuple[str, str]]] = []
         self._on_change: Callable[[], None] | None = None
+        self._streaming_index: int | None = None
 
     def set_on_change(self, callback: Callable[[], None] | None) -> None:
         with self._lock:
@@ -262,12 +257,38 @@ class _TranscriptBuffer:
             self._revision += 1
         self._notify()
 
-    def append_markdown(self, text: str) -> None:
+    def update_streaming_markdown(self, text: str) -> None:
         cleaned = _printable(text).strip()
         if not cleaned:
             return
         with self._lock:
-            self._entries.append(("markdown", cleaned))
+            if self._streaming_index is not None and self._streaming_index < len(self._entries):
+                self._entries[self._streaming_index] = ("markdown", cleaned)
+            else:
+                self._streaming_index = len(self._entries)
+                self._entries.append(("markdown", cleaned))
+            self._revision += 1
+        self._notify()
+
+    def clear_streaming_markdown(self) -> None:
+        with self._lock:
+            if self._streaming_index is not None and self._streaming_index < len(self._entries):
+                del self._entries[self._streaming_index]
+                self._revision += 1
+            self._streaming_index = None
+        self._notify()
+
+    def append_markdown(self, text: str) -> None:
+        cleaned = _printable(text).strip()
+        if not cleaned:
+            self.clear_streaming_markdown()
+            return
+        with self._lock:
+            if self._streaming_index is not None and self._streaming_index < len(self._entries):
+                self._entries[self._streaming_index] = ("markdown", cleaned)
+                self._streaming_index = None
+            else:
+                self._entries.append(("markdown", cleaned))
             self._revision += 1
         self._notify()
 
@@ -286,6 +307,7 @@ class _TranscriptBuffer:
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._streaming_index = None
             self._revision += 1
         self._notify()
 
@@ -324,8 +346,11 @@ class _TranscriptBuffer:
                     console.print(Text(raw))
             elif kind == "markdown":
                 console.print()
-                console.print("[#e5e5e5]●[/]")
-                console.print(Markdown(str(payload)))
+                grid = Table.grid(padding=(0, 1))
+                grid.add_column(width=1, no_wrap=True)
+                grid.add_column(ratio=1)
+                grid.add_row(Text("●", style="#e5e5e5"), Markdown(str(payload)))
+                console.print(grid)
                 console.print()
             elif kind == "dynamic":
                 console.print(payload(w))  # type: ignore[misc]
@@ -382,6 +407,7 @@ class TerminalInput:
         *,
         models: dict[str, str] | None = None,
         mode_getter: Callable[[], str] | None = None,
+        context_status_getter: Callable[[], tuple[int, int, float] | None] | None = None,
         tool_display: ToolDisplayController | None = None,
         on_toggle_expand: Callable[[], None] | None = None,
         transcript: _TranscriptBuffer | None = None,
@@ -392,6 +418,7 @@ class TerminalInput:
     ) -> None:
         self.permission_mode, self.active_model, self.models = permission_mode, active_model, models or {}
         self.mode_getter, self.tool_display, self.on_toggle_expand = mode_getter, tool_display, on_toggle_expand
+        self.context_status_getter = context_status_getter
         self.transcript = transcript
         self.on_submit = on_submit
         self.on_event = on_event
@@ -556,6 +583,11 @@ class TerminalInput:
                 ("class:toolbar.sep", "·"), ("class:toolbar.model", f" {self.model_display or '未选择'} "),
                 ("class:toolbar.sep", "·"), ("class:toolbar.tools", f" 工具:{tool_state} (Ctrl+O) · / 菜单 "),
             ]
+        ctx_status = self.context_status_getter() if self.context_status_getter is not None else None
+        if ctx_status is not None:
+            _used, _avail, pct = ctx_status
+            ctx_style = "class:toolbar.perm.auto" if pct >= 80 else "class:toolbar.tools"
+            fragments.extend([("class:toolbar.sep", "·"), (ctx_style, f" ctx:{pct:.0f}% ")])
         if self.queued_count > 0:
             fragments.extend([("class:toolbar.sep", "·"), ("class:toolbar.perm.auto", f" 已排队:{self.queued_count} ")])
         if self.transient_notice:
@@ -822,7 +854,7 @@ class TerminalInput:
                 style=TUI_STYLE,
                 full_screen=use_full_screen,
                 mouse_support=use_full_screen,
-                erase_when_done=not use_full_screen,
+                erase_when_done=True,
             )
             with self._lock:
                 if self._event_pending:
@@ -1038,8 +1070,11 @@ def _print_assistant_markdown(console: Console, text: str) -> None:
     if not cleaned:
         return
     console.print()
-    console.print("[#e5e5e5]●[/]")
-    console.print(Markdown(cleaned))
+    grid = Table.grid(padding=(0, 1))
+    grid.add_column(width=1, no_wrap=True)
+    grid.add_column(ratio=1)
+    grid.add_row(Text("●", style="#e5e5e5"), Markdown(cleaned))
+    console.print(grid)
     console.print()
 
 
@@ -1093,6 +1128,8 @@ class _StreamPrinter:
             self._live_console = None
             self._chunks.clear()
             self._active = False
+        if self._transcript is not None:
+            self._transcript.clear_streaming_markdown()
         if self._on_activity is not None:
             self._on_activity("")
 
@@ -1100,13 +1137,15 @@ class _StreamPrinter:
         if not text:
             return
         activity_msg = ""
+        streamed_text = ""
         with self._lock:
             self._chunks.append(text)
             if self._on_activity is not None:
+                first_chunk = not self._active
                 self._active = True
-                joined = "".join(self._chunks)
-                last_line = next((ln.strip() for ln in reversed(joined.splitlines()) if ln.strip()), "")
-                activity_msg = f"● 生成中 ({len(joined)} 字) {last_line}"
+                streamed_text = "".join(self._chunks)
+                if first_chunk:
+                    activity_msg = "● 正在输出..."
             elif self._color:
                 if not self._active:
                     self._active = True
@@ -1129,6 +1168,8 @@ class _StreamPrinter:
                 sys.stdout.write(text)
                 sys.stdout.flush()
                 return
+        if streamed_text and self._transcript is not None:
+            self._transcript.update_streaming_markdown(streamed_text)
         if activity_msg and self._on_activity is not None:
             self._on_activity(activity_msg)
 
@@ -1388,6 +1429,7 @@ def run_terminal_chat(
                 break
             _stop_ticker()
             with state_lock:
+                elapsed = (time.monotonic() - turn_started_at) if turn_started_at is not None else None
                 turn_started_at = None
                 wt = worker_thread
                 worker_thread = None
@@ -1461,6 +1503,10 @@ def run_terminal_chat(
                 return
             else:
                 show_result(session, payload, permission_mode=permission_mode, read_input=read_fn, stream_printer=stream_printer, transcript=transcript)  # type: ignore[arg-type]
+                if transcript is not None and isinstance(payload, str):
+                    stamp = time.strftime("%H:%M")
+                    meta = f"✻ 完成 · 耗时 {elapsed:.1f}s · {stamp}" if elapsed is not None else f"✻ 完成 · {stamp}"
+                    transcript.append(f"[#737373]{meta}[/]")
         if worker_thread is None and pending_queue:
             nxt = pending_queue.popleft()
             if terminal_input is not None:
@@ -1494,7 +1540,7 @@ def run_terminal_chat(
                 terminal_input.queued_count = len(pending_queue)
                 terminal_input.transient_notice = f"当前正在输出，已排队 {len(pending_queue)} 条（Esc 可中断）"
             return None
-        if cmd in {"/expand", "/memory", "/tools", "/tool", "/skill", "/mcp", "/task", "/context", "/help"}:
+        if cmd in {"/expand", "/memory", "/tools", "/tool", "/skill", "/mcp", "/task", "/context", "/compact", "/resume", "/help"}:
             return line
         if cmd == "/model":
             if not arg:
@@ -1528,13 +1574,6 @@ def run_terminal_chat(
                     TaskStateStore(state_root() / "projects" / project_identity(Path.cwd()) / "task.json").set_goal(extra_prompt)
                 _echo_user_message(extra_prompt, color=color, transcript=transcript)
                 _start_bg_turn(lambda p=extra_prompt: session.send(p))
-            return None
-        if cmd == "/resume":
-            if not session.has_pending_checkpoint or session.pending_pause is None:
-                if terminal_input is not None:
-                    terminal_input.transient_notice = "当前没有挂起的断点轮次。"
-            else:
-                _start_bg_turn(lambda: session.pending_pause)  # type: ignore[arg-type]
             return None
         if cmd == "/hitl":
             target = {"default": "default", "on": "default", "auto": "auto", "off": "auto"}.get(arg.casefold())
@@ -1573,6 +1612,7 @@ def run_terminal_chat(
         active_model,
         models=models,
         mode_getter=lambda: session.mode,
+        context_status_getter=lambda: session.context_status,
         tool_display=tool_display,
         transcript=transcript,
         on_submit=_handle_inline_submit,
@@ -1714,15 +1754,71 @@ def run_terminal_chat(
                     else:
                         _safe_run_turn(session, lambda: session.send(extra_prompt), permission_mode, read_fn, color, stream_printer)
             elif cmd == "/resume":
-                if not session.has_pending_checkpoint or session.pending_pause is None:
+                saved = session.list_saved_sessions()
+                has_ckpt = session.has_pending_checkpoint and session.pending_pause is not None
+                if not saved and not has_ckpt:
                     if terminal_input is not None:
-                        terminal_input.transient_notice = "当前没有挂起的断点轮次。"
+                        terminal_input.transient_notice = "当前没有可恢复的历史会话或挂起断点。"
                     else:
-                        print("当前没有挂起的断点轮次。")
-                elif terminal:
-                    _start_bg_turn(lambda: session.pending_pause)  # type: ignore[arg-type]
+                        print("当前没有可恢复的历史会话或挂起断点。")
+                elif has_ckpt and not saved:
+                    if terminal:
+                        _start_bg_turn(lambda: session.pending_pause)  # type: ignore[arg-type]
+                    else:
+                        _safe_run_turn(session, lambda: session.pending_pause, permission_mode, read_fn, color, stream_printer)  # type: ignore[arg-type]
                 else:
-                    _safe_run_turn(session, lambda: session.pending_pause, permission_mode, read_fn, color, stream_printer)  # type: ignore[arg-type]
+                    def _rel_time(ts: float) -> str:
+                        diff = max(0, int(time.time() - ts))
+                        if diff < 60:
+                            return f"{diff}s ago"
+                        if diff < 3600:
+                            return f"{diff // 60}m ago"
+                        if diff < 86400:
+                            return f"{diff // 3600}h ago"
+                        return f"{diff // 86400}d ago"
+
+                    items: list[MenuItem] = []
+                    if has_ckpt:
+                        items.append(MenuItem(key="__ckpt__", label="⚡ 恢复挂起断点 (checkpoint.json)", meta="继续上次未完成的轮次"))
+                    for s in saved:
+                        kb = max(0.1, float(s["size_bytes"]) / 1024.0)
+                        sid_short = str(s["session_id"])[:8]
+                        items.append(
+                            MenuItem(
+                                key=str(s["path"]),
+                                label=str(s["title"]),
+                                tag=sid_short,
+                                meta=f"{_rel_time(float(s['updated_at']))} · {s['turn_count']} 轮 · {kb:.1f}KB",
+                            )
+                        )
+                    outcome = run_interactive_menu(
+                        title="恢复历史会话 (/resume)",
+                        subtitle="选择要恢复的历史会话",
+                        items_provider=lambda: items,
+                        footer_hints=(("↑/↓/鼠标", "选择"), ("Enter", "恢复"), ("Esc/q", "返回")),
+                    ) if terminal else None
+                    if outcome is not None and outcome.item is not None:
+                        if outcome.item.key == "__ckpt__":
+                            _start_bg_turn(lambda: session.pending_pause)  # type: ignore[arg-type]
+                        else:
+                            try:
+                                session.restore_session(Path(outcome.item.key))
+                            except RuntimeError as error:
+                                if terminal_input is not None:
+                                    terminal_input.transient_notice = f"恢复失败：{error}"
+                            else:
+                                tool_display.entries.clear()
+                                if transcript is not None:
+                                    transcript.clear()
+                                    _populate_banner()
+                                    transcript.append("[#737373]── 已恢复历史会话 ──[/]")
+                                    for role, content in session.recent_display_messages(limit=20):
+                                        if role == "user":
+                                            _echo_user_message(content, color=color, transcript=transcript)
+                                        else:
+                                            transcript.append_markdown(content)
+                                if terminal_input is not None:
+                                    terminal_input.transient_notice = "已恢复所选历史会话"
             elif cmd == "/memory":
                 _manage_memory(line, memory or MemoryManager(state_root(), project_identity(Path.cwd())), read_input=read_fn)
             elif cmd in {"/tools", "/tool"}:
@@ -1753,7 +1849,32 @@ def run_terminal_chat(
             elif cmd == "/task":
                 _manage_task(line, Path.cwd(), read_input=read_fn)
             elif cmd == "/context":
-                _show_context_trace(read_input=read_fn)
+                _show_context_trace(line, trace_html_path=session.trace_html_path, read_input=read_fn)
+            elif cmd == "/compact":
+                try:
+                    stats = session.compact(arg)
+                except RuntimeError as error:
+                    _show_info_lines("手动压缩 (/compact)", [str(error)], read_fn)
+                else:
+                    if not stats.get("compacted"):
+                        _show_info_lines(
+                            "手动压缩 (/compact)",
+                            [f"当前可压缩的旧轮次不足，未生成新摘要（当前约 {stats.get('before_tokens', 0)} tokens）。"],
+                            read_fn,
+                        )
+                    else:
+                        before = int(stats.get("before_tokens") or 0)
+                        after = int(stats.get("after_tokens") or 0)
+                        saved = max(0, before - after)
+                        pct = f"{saved * 100 / before:.1f}%" if before > 0 else "0%"
+                        _show_info_lines(
+                            "手动压缩 (/compact)",
+                            [
+                                f"已完成非破坏性压缩（来源：{stats.get('source')}，覆盖 {stats.get('covered_turns')} 轮，原始记录完整保留）。",
+                                f"历史估算 Token：{before} -> {after}（节省 {saved}，{pct}）",
+                            ],
+                            read_fn,
+                        )
             elif cmd == "/help":
                 _show_info_lines("可用斜杠命令 (/help)", [f"{c:<10} {d}" for c, d in SLASH_COMMANDS], read_fn)
             elif cmd == "/new":
@@ -1790,6 +1911,8 @@ def run_terminal_chat(
         _stop_ticker()
         if warmup_timer is not None:
             warmup_timer.cancel()
+        if terminal and session.recent_display_messages(limit=1):
+            print(f"\nResume this session with:\nminicc --resume {session.session_id[:8]}", flush=True)
 
 
 def _safe_run_turn(
@@ -2215,7 +2338,51 @@ def _manage_task(line: str, workspace: Path, *, read_input: Callable[[str], str]
         print(f"任务状态操作失败：{error}", file=sys.stderr)
 
 
-def _show_context_trace(*, read_input: Callable[[str], str] | None = None) -> None:
+def _format_context_source(src: dict) -> str:
+    kind = str(src.get("kind", "?"))
+    if kind == "instruction":
+        flag = " [已截断]" if src.get("truncated") else ""
+        return f"- [指令] {src.get('path')} ({src.get('chars', 0)} 字符){flag}"
+    if kind == "system_prompt":
+        return f"- [身份] {src.get('name')} ({src.get('agent_id')}) · mode={src.get('mode', 'normal')} ({src.get('chars', 0)} 字符)"
+    if kind == "tools":
+        names = src.get("names") or []
+        return f"- [工具] {len(names)} 个：{', '.join(str(n) for n in names)}"
+    if kind == "memory":
+        matches = src.get("matches") or []
+        return f"- [记忆] 召回 {len(matches)} 条"
+    if kind == "skill":
+        items = src.get("items") or []
+        names = ", ".join(str(i.get("name")) for i in items if isinstance(i, dict))
+        omitted = src.get("omitted_count", 0)
+        extra = f"（省略 {omitted}）" if omitted else ""
+        return f"- [Skill] {len(items)} 个：{names}{extra}"
+    if kind == "rag":
+        return f"- [RAG] 召回 {len(src.get('items') or [])} 段"
+    if kind == "task_state":
+        flag = " [已截断]" if src.get("truncated") else ""
+        return f"- [任务状态] {src.get('path')}{flag}"
+    if kind == "session_history":
+        return f"- [会话历史] {src.get('message_count', 0)} 条消息 / {len(src.get('turn_ids') or [])} 轮"
+    if kind == "summary":
+        return f"- [历史摘要] 覆盖 {src.get('message_count', 0)} 条消息"
+    return f"- [{kind}] {json.dumps(src, ensure_ascii=False)}"
+
+
+def _show_context_trace(
+    line: str = "",
+    *,
+    trace_html_path: Path | None = None,
+    read_input: Callable[[str], str] | None = None,
+) -> None:
+    subcmd = line.strip().split(maxsplit=1)[1].strip().lower() if len(line.strip().split(maxsplit=1)) > 1 else ""
+    if subcmd in {"open", "html"}:
+        if trace_html_path is None or not trace_html_path.is_file():
+            _show_info_lines("Context Trace 报告 (/context open)", ["当前会话尚未生成 HTML Trace 报告，先发送一条消息后再试。"], read_input)
+            return
+        webbrowser.open(trace_html_path.as_uri())
+        _show_info_lines("Context Trace 报告 (/context open)", [f"已打开：{trace_html_path}"], read_input)
+        return
     try:
         lines = (state_root() / "context-traces.jsonl").read_text(encoding="utf-8").splitlines()
     except OSError as error:
@@ -2236,9 +2403,40 @@ def _show_context_trace(*, read_input: Callable[[str], str] | None = None) -> No
         if not _use_tui_menu(read_input):
             print("还没有 Context 请求记录。")
         return
+
+    est = int(trace.get("estimated_tokens") or 0)
+    avail = int(trace.get("available_input_tokens") or 0)
+    budget_txt = f"{est} / {avail} ({est * 100 / avail:.1f}%)" if avail > 0 else str(est)
+    sec = trace.get("section_tokens") if isinstance(trace.get("section_tokens"), dict) else {}
+    static_tok = int(trace.get("static_prefix_tokens") or 0)
+    reminder_tok = int(trace.get("reminder_tokens") or 0)
+    history_tok = int(sec.get("history") or 0)
+    tools_tok = int(sec.get("tools") or 0)
+    total_bar = max(1, est or (static_tok + reminder_tok + history_tok + tools_tok))
+
+    actual_in = trace.get("actual_input_tokens")
+    cached_in = trace.get("cached_input_tokens")
+    actual_out = trace.get("actual_output_tokens")
+    if isinstance(actual_in, int) and actual_in > 0 and isinstance(cached_in, int):
+        cache_txt = f"{cached_in} / {actual_in} ({cached_in * 100 / actual_in:.1f}%)"
+    else:
+        cache_txt = f"{cached_in if cached_in is not None else '-'}"
+
+    shed = trace.get("shed_sections") or []
+    shed_txt = ", ".join(str(s) for s in shed) if shed else "无"
+
     summary = [
-        f"模式：{trace.get('mode', 'normal')}；估算输入：{trace.get('estimated_tokens')}；实际输入：{trace.get('actual_input_tokens')}；实际输出：{trace.get('actual_output_tokens')}",
-        f"裁剪消息：{trace.get('trimmed_messages')}；生成摘要：{'是' if trace.get('summarized') else '否'}；预算超出：{trace.get('budget_overflow_tokens', 0)}",
-        *[f"- {json.dumps(src, ensure_ascii=False)}" for src in trace.get("sources", [])],
+        f"模式：{trace.get('mode', 'normal')} | 模型：{trace.get('model') or '-'} | 估算预算：{budget_txt}",
+        f"实际 Token：输入 {actual_in if actual_in is not None else '-'} | 输出 {actual_out if actual_out is not None else '-'} | Cache 命中：{cache_txt}",
+        "四段分布："
+        f" Static Prefix {static_tok} ({static_tok * 100 / total_bar:.0f}%)"
+        f" | Reminder {reminder_tok} ({reminder_tok * 100 / total_bar:.0f}%)"
+        f" | History {history_tok} ({history_tok * 100 / total_bar:.0f}%)"
+        f" | Tools {tools_tok} ({tools_tok * 100 / total_bar:.0f}%)",
+        f"压缩/裁剪：裁剪消息 {trace.get('trimmed_messages', 0)} | 摘要 {'是' if trace.get('summarized') else '否'} | 丢弃段 {shed_txt} | 溢出 {trace.get('budget_overflow_tokens', 0)}",
+        "来源明细：",
+        *[_format_context_source(src) for src in trace.get("sources", []) if isinstance(src, dict)],
     ]
-    _show_info_lines("Context 来源与预算记录 (/context)", summary, read_input)
+    if trace_html_path is not None and trace_html_path.is_file():
+        summary.append(f"提示：输入 /context open 打开完整 HTML Trace（{trace_html_path}）")
+    _show_info_lines("Context 预算与来源 (/context)", summary, read_input)

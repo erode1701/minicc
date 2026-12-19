@@ -22,8 +22,18 @@ from src.harness.tools.base import BaseTool, ToolCall, schema_size, tool_definit
 logger = logging.getLogger(__name__)
 
 
-def _wire_message(message: Message) -> dict:
-    wire: dict[str, object] = {"role": message["role"], "content": message["content"]}
+def _wire_message(message: Message, *, prompt_caching: bool = False) -> dict:
+    content: object = message["content"]
+    cache_control = message.get("cache_control")
+    if (
+        prompt_caching
+        and isinstance(content, str)
+        and content
+        and isinstance(cache_control, dict)
+        and cache_control
+    ):
+        content = [{"type": "text", "text": content, "cache_control": dict(cache_control)}]
+    wire: dict[str, object] = {"role": message["role"], "content": content}
     if "call_id" in message:
         wire["tool_call_id"] = message["call_id"]
     if "tool_calls" in message:
@@ -91,6 +101,81 @@ def load_model_config(config_path: Path) -> dict:
             raise ValueError(f"模型 {alias} 的 context_budget 配置必须是对象。")
     config["models"] = _expand_provider_models(config["models"])
     return config
+
+
+def lookup_model_context_window(route: str) -> tuple[str, int, int] | None:
+    """Look up (matched_key, context_window_tokens, output_tokens) from LiteLLM's local map."""
+    try:
+        import litellm
+
+        cost_map = litellm.model_cost
+    except Exception:
+        return None
+    if not isinstance(cost_map, dict):
+        return None
+    candidates: list[str] = [route]
+    bare = route.partition("/")[2] or route
+    if bare != route:
+        candidates.append(bare)
+    matched_key: str | None = None
+    info: dict | None = None
+    for cand in candidates:
+        entry = cost_map.get(cand)
+        if isinstance(entry, dict) and (entry.get("max_input_tokens") or entry.get("max_tokens")):
+            matched_key, info = cand, entry
+            break
+    if info is None:
+        suffix = f"/{bare}"
+        for k, entry in cost_map.items():
+            if k.endswith(suffix) and isinstance(entry, dict) and (entry.get("max_input_tokens") or entry.get("max_tokens")):
+                matched_key, info = k, entry
+                break
+    if info is None or matched_key is None:
+        return None
+    max_input = info.get("max_input_tokens") or info.get("max_tokens")
+    if not isinstance(max_input, int) or max_input < 1024:
+        return None
+    raw_out = info.get("max_output_tokens")
+    out_reserve = min(int(raw_out), 8192) if isinstance(raw_out, int) and raw_out > 0 else 4096
+    return matched_key, int(max_input), out_reserve
+
+
+def sync_model_context_budgets(config_path: Path) -> list[dict[str, object]]:
+    """Fill missing context_budget.context_window_tokens in models.json from LiteLLM's local map."""
+    raw = json.loads(config_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or not isinstance(raw.get("models"), dict):
+        raise ValueError("模型配置需要包含 models 对象。")
+    report: list[dict[str, object]] = []
+    changed = False
+    for alias, entry in raw["models"].items():
+        if not isinstance(entry, dict):
+            continue
+        existing = entry.get("context_budget")
+        if isinstance(existing, dict) and isinstance(existing.get("context_window_tokens"), int):
+            report.append({"alias": alias, "status": "kept", "window": existing["context_window_tokens"], "matched": None})
+            continue
+        route = entry.get("model")
+        if not isinstance(route, str) or not route.strip():
+            report.append({"alias": alias, "status": "unmapped", "window": None, "matched": None})
+            continue
+        found = lookup_model_context_window(route.strip())
+        if found is None:
+            report.append({"alias": alias, "status": "unmapped", "window": None, "matched": route})
+            continue
+        matched_key, window, out_reserve = found
+        budget = dict(existing) if isinstance(existing, dict) else {}
+        budget["context_window_tokens"] = window
+        budget.setdefault("output_tokens", out_reserve)
+        entry["context_budget"] = budget
+        changed = True
+        report.append({"alias": alias, "status": "updated", "window": window, "output": budget["output_tokens"], "matched": matched_key})
+    if changed:
+        orig_mode = config_path.stat().st_mode & 0o777
+        tmp = config_path.with_suffix(config_path.suffix + ".tmp")
+        tmp.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.chmod(tmp, orig_mode)
+        os.replace(tmp, config_path)
+    return report
 
 
 def model_labels(config: dict) -> dict[str, str]:
@@ -214,6 +299,13 @@ def create_model(config: dict, alias: str) -> Complete:
     extra_body = model.get("extra_body", {})
     if not isinstance(extra_body, dict):
         raise ValueError(f"模型 {alias} 的 extra_body 应为对象。")
+    raw_caching = model.get("prompt_caching")
+    if raw_caching is None:
+        prompt_caching = route.lower().startswith("anthropic/")
+    elif isinstance(raw_caching, bool):
+        prompt_caching = raw_caching
+    else:
+        raise ValueError(f"模型 {alias} 的 prompt_caching 应为布尔值。")
     api_key = _non_empty_str(os.environ.get(api_key_env, ""), f"模型 {alias} 需要环境变量 {api_key_env}。")
 
     def _build_usage(tools: tuple[BaseTool, ...], response: object, usage: object, cost_usd: float | None = None) -> RequestUsage:
@@ -238,7 +330,7 @@ def create_model(config: dict, alias: str) -> Complete:
         kwargs = {"tools": tool_definitions(tools)} if tools else {}
         base_params = dict(
             model=route,
-            messages=[_wire_message(m) for m in messages],
+            messages=[_wire_message(m, prompt_caching=prompt_caching) for m in messages],
             api_key=api_key,
             api_base=api_base,
             extra_body=extra_body,

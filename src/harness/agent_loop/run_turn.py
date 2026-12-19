@@ -24,6 +24,7 @@ class _MessageContent(TypedDict, total=False):
     tool_calls: tuple[ToolCall, ...]
     call_id: str
     _source_turn_id: str
+    cache_control: dict[str, str]
 
 
 class Message(_MessageContent):
@@ -228,7 +229,7 @@ def run_turn(
     invalid_arg_counts: dict[str, int] = {}
     tripped_tools: set[str] = set()
     available_tools = lambda: (
-        executor.offered_tools(tuple(t for t in registry.all(mode=mode) if t.name not in tripped_tools))
+        executor.offered_tools(tuple(registry.all(mode=mode)))
         if registry is not None else ()
     )
     seen_ids: set[str] = {c.call_id for m in turn.messages for c in m.get("tool_calls", ())}
@@ -329,6 +330,12 @@ def run_turn(
                 attempts += 1
                 if key in denied:
                     outcome = ToolResult(call.call_id, "用户已拒绝这个操作。请换一种做法。", "APPROVAL_DENIED")
+                elif call.name in tripped_tools:
+                    outcome = ToolResult(
+                        call.call_id,
+                        f"工具 {call.name} 已因连续参数非法触发熔断（TOOL_CIRCUIT_OPEN），本轮禁止再次调用，请换用其他工具或做法。",
+                        "TOOL_CIRCUIT_OPEN",
+                    )
                 elif key in active_approved_writes and same_call:
                     outcome = ToolResult(call.call_id, "本轮已执行过这项获批操作。请检查已有结果。", "DUPLICATE_APPROVED_CALL")
                 elif same_call and repeats >= 3:

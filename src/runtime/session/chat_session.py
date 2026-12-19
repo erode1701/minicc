@@ -36,7 +36,7 @@ from src.harness.agent_loop.run_turn import (
     invoke_complete,
     run_turn,
 )
-from src.harness.context.assembler import ContextAssembler
+from src.harness.context.assembler import CompactionNode, ContextAssembler
 from src.harness.tools.base import CancellationToken, ToolCall, ToolResult
 from src.harness.tools.registry import ToolRegistry
 
@@ -73,6 +73,7 @@ class ChatSession:
         on_text_delta: Callable[[str], None] | None = None,
         trace_dir: Path | None = None,
         trace_logger: SessionTraceLogger | None = None,
+        start_fresh: bool = False,
     ) -> None:
         if mode not in SESSION_MODES:
             raise ValueError(f"运行模式必须是 {', '.join(sorted(SESSION_MODES))}。")
@@ -85,7 +86,14 @@ class ChatSession:
         self._artifact_dir = Path(artifact_dir) if artifact_dir is not None else None
         self._approval_policy: Callable[[], str] | None = None
         self._max_goal_rounds = max(1, max_goal_rounds)
-        self._session_id, self._history, loaded_mode = self._load_history(history_path)
+        self._session_id, self._history, loaded_mode, self._compactions = self._load_history(history_path)
+        self._last_context_status: tuple[int, int] | None = None
+        if start_fresh and self._history and history_path is not None and not (
+            self._checkpoint_path is not None and self._checkpoint_path.exists()
+        ):
+            self._archive_current_history_file()
+            self._session_id, self._history, self._compactions = uuid4().hex, [], []
+            loaded_mode = mode
         self._trace_dir = Path(trace_dir) if trace_dir is not None else None
         if trace_logger is not None:
             self._trace_logger: SessionTraceLogger | None = trace_logger
@@ -115,6 +123,53 @@ class ChatSession:
     @property
     def session_id(self) -> str:
         return self._session_id
+
+    @property
+    def context_status(self) -> tuple[int, int, float] | None:
+        if self._last_context_status is None:
+            return None
+        used, avail = self._last_context_status
+        if avail <= 0:
+            return None
+        return used, avail, used * 100.0 / avail
+
+    def compact(self, focus: str = "") -> dict[str, Any]:
+        """Force a persistent non-destructive compaction node over older uncovered turns."""
+        with self._turn_lock:
+            if self._active is not None:
+                raise RuntimeError("当前轮次正在执行中，请等待完成后再执行 /compact。")
+            if self._context is None:
+                raise RuntimeError("当前会话未启用 ContextAssembler，无法压缩。")
+            messages: list[Message] = [
+                {**m, "_source_turn_id": r.turn_id}
+                for r in self._history
+                for m in r.messages
+            ]
+            node, before_tokens, after_tokens = self._context.compact(
+                messages,
+                compactions=tuple(self._compactions),
+                focus=focus,
+            )
+            if node is None:
+                return {
+                    "compacted": False,
+                    "before_tokens": before_tokens,
+                    "after_tokens": after_tokens,
+                    "covered_turns": len(self._compactions[-1].covered_turn_ids) if self._compactions else 0,
+                    "source": None,
+                }
+            self._compactions.append(node)
+            self._save_history()
+            avail = self._context.budget.available_input_tokens
+            # Refresh live status bar immediately using the compacted estimate.
+            self._last_context_status = (min(after_tokens, max(0, avail)), avail) if avail > 0 else None
+            return {
+                "compacted": True,
+                "before_tokens": before_tokens,
+                "after_tokens": after_tokens,
+                "covered_turns": len(node.covered_turn_ids),
+                "source": node.source,
+            }
 
     def recent_display_messages(self, limit: int = 12) -> list[tuple[str, str]]:
         """Return recent visible (role, content) pairs for restoring the TUI transcript on reopen."""
@@ -165,6 +220,14 @@ class ChatSession:
                 raise RuntimeError("当前轮次正在执行中，请等待完成或暂停后再切换模型。")
             self._complete = complete
 
+    def set_context_budget(self, budget) -> None:
+        with self._turn_lock:
+            if self._context is not None:
+                self._context.budget = budget
+                if self._last_context_status is not None and budget.available_input_tokens > 0:
+                    used, _ = self._last_context_status
+                    self._last_context_status = (used, budget.available_input_tokens)
+
     def get_model(self) -> Complete:
         return self._complete
 
@@ -205,6 +268,13 @@ class ChatSession:
             return invoke_complete(self._complete, msgs, tools, timeout, cb)
 
         def _on_trace(event: str, payload: dict[str, Any]) -> None:
+            if event == "llm_response":
+                usage = payload.get("usage")
+                actual_in = usage.get("input_tokens") if isinstance(usage, dict) else getattr(usage, "input_tokens", None)
+                if isinstance(actual_in, int) and actual_in > 0 and self._context is not None:
+                    avail = self._context.budget.available_input_tokens
+                    if avail > 0:
+                        self._last_context_status = (actual_in, avail)
             if self._trace_logger is not None:
                 self._trace_logger.log(event, turn_id=record.turn_id, **payload)
                 if event == "hitl_pause":
@@ -332,6 +402,98 @@ class ChatSession:
             self._settle_partial(self._active)
             return True
 
+    def _archive_current_history_file(self) -> Path | None:
+        if self._history_path is None or not self._history_path.exists():
+            return None
+        archive = self._history_path.parent / "sessions" / f"session-{self._session_id}.json"
+        ensure_private_dir(archive.parent)
+        self._history_path.replace(archive)
+        return archive
+
+    def list_saved_sessions(self, limit: int = 20) -> list[dict[str, Any]]:
+        """List archived sessions for /resume, newest first."""
+        if self._history_path is None:
+            return []
+        sessions_dir = self._history_path.parent / "sessions"
+        if not sessions_dir.is_dir():
+            return []
+        import json
+
+        entries: list[dict[str, Any]] = []
+        for path in sessions_dir.glob("session-*.json"):
+            try:
+                stat = path.stat()
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                turns = raw.get("turns", []) if isinstance(raw, dict) else raw
+                if not isinstance(turns, list) or not turns:
+                    continue
+                sid = (raw.get("session_id") if isinstance(raw, dict) else None) or path.stem.removeprefix("session-")
+                title = ""
+                for turn in turns:
+                    msgs = turn.get("messages", []) if isinstance(turn, dict) else []
+                    first_user = next(
+                        (str(m.get("content") or "").strip() for m in msgs if isinstance(m, dict) and m.get("role") == "user" and str(m.get("content") or "").strip()),
+                        "",
+                    )
+                    if first_user:
+                        title = " ".join(first_user.split())[:60]
+                        break
+                entries.append({
+                    "session_id": str(sid),
+                    "path": path,
+                    "title": title or "未命名会话",
+                    "turn_count": len(turns),
+                    "updated_at": stat.st_mtime,
+                    "size_bytes": stat.st_size,
+                })
+            except (OSError, ValueError, TypeError):
+                continue
+        entries.sort(key=lambda item: float(item["updated_at"]), reverse=True)
+        return entries[: max(1, limit)]
+
+    def restore_session_by_id(self, session_id_prefix: str) -> int:
+        """Find and restore a saved (or current) session by full ID or unique prefix."""
+        needle = session_id_prefix.strip()
+        if not needle:
+            raise ValueError("请提供有效的会话 ID。")
+        if self._session_id.startswith(needle):
+            return sum(len(r.messages) for r in self._history)
+        saved = self.list_saved_sessions(limit=200)
+        matches = [s for s in saved if str(s["session_id"]).startswith(needle)]
+        if not matches:
+            raise RuntimeError(f"未找到匹配的会话 ID：{needle}")
+        if len(matches) > 1:
+            ids = ", ".join(str(m["session_id"])[:8] for m in matches[:5])
+            raise RuntimeError(f"会话 ID 前缀不唯一（匹配：{ids}），请输入更长的前缀。")
+        return self.restore_session(Path(matches[0]["path"]))
+
+    def restore_session(self, session_path: Path) -> int:
+        """Archive the current non-empty session and load the chosen saved session."""
+        with self._turn_lock:
+            if self._active is not None:
+                if self._is_clean_retry_pause():
+                    self._active.driver.close()
+                    self._settle_partial(self._active)
+                else:
+                    raise RuntimeError("请先结束当前轮次，再恢复其他会话。")
+            sid, turns, mode, compactions = self._load_history(session_path)
+            if self._history and self._history_path is not None and self._history_path.exists():
+                self._archive_current_history_file()
+            self._clear_checkpoint()
+            self._session_id = sid
+            self._history = turns
+            self._mode = mode if mode in SESSION_MODES else "normal"
+            self._compactions = compactions
+            self._last_context_status = None
+            if self._trace_dir is not None or self._history_path is not None:
+                target_trace_dir = self._trace_dir if self._trace_dir is not None else self._history_path.parent / "traces"  # type: ignore[union-attr]
+                self._trace_logger = SessionTraceLogger(
+                    target_trace_dir / _trace_filename(self._session_id),
+                    session_id=self._session_id,
+                )
+            self._save_history()
+            return sum(len(r.messages) for r in self._history)
+
     def new_chat(self) -> str:
         with self._turn_lock:
             if self._active is not None:
@@ -348,7 +510,8 @@ class ChatSession:
             if self._context is not None:
                 self._context.archive_task_state(previous_id)
             self._clear_checkpoint()
-            self._session_id, self._history = uuid4().hex, []
+            self._session_id, self._history, self._compactions = uuid4().hex, [], []
+            self._last_context_status = None
             if self._trace_dir is not None or self._history_path is not None:
                 target_trace_dir = self._trace_dir if self._trace_dir is not None else self._history_path.parent / "traces"  # type: ignore[union-attr]
                 self._trace_logger = SessionTraceLogger(
@@ -479,7 +642,12 @@ class ChatSession:
 
     def _assemble_context(self, messages: list[Message], tools: tuple) -> tuple[list[Message], dict]:
         assert self._context is not None
-        res = self._context.assemble(messages, tools, mode=self._mode)
+        res = self._context.assemble(messages, tools, mode=self._mode, compactions=tuple(self._compactions))
+        if res.new_compaction is not None:
+            self._compactions.append(res.new_compaction)
+            self._save_history()
+        if res.trace.available_input_tokens > 0:
+            self._last_context_status = (res.trace.estimated_tokens, res.trace.available_input_tokens)
         return res.messages, {**res.trace.__dict__, "session_id": self._session_id, "_record": self._context.record}
 
     def _save_checkpoint(self, turn: _ActiveTurn) -> None:
@@ -589,22 +757,41 @@ class ChatSession:
     def _save_history(self) -> None:
         if self._history_path is not None:
             try:
-                payload = {"session_id": self._session_id, "mode": self._mode, "turns": [{"turn_id": r.turn_id, "messages": _serialize_messages(r.messages)} for r in self._history]}
+                payload = {
+                    "session_id": self._session_id,
+                    "mode": self._mode,
+                    "turns": [{"turn_id": r.turn_id, "messages": _serialize_messages(r.messages)} for r in self._history],
+                    "compactions": [c.to_dict() for c in self._compactions],
+                }
                 with file_lock(self._history_path):
                     atomic_write_json(self._history_path, payload)
             except OSError:
                 logging.getLogger(__name__).exception("Unable to persist session history")
 
     @staticmethod
-    def _load_history(path: Path | None) -> tuple[str, list[TurnRecord], str]:
+    def _load_history(path: Path | None) -> tuple[str, list[TurnRecord], str, list[CompactionNode]]:
         if path is None or not path.exists():
-            return uuid4().hex, [], "normal"
+            return uuid4().hex, [], "normal", []
         try:
             import json
 
             raw = json.loads(path.read_text(encoding="utf-8"))
-            sid, mode, turns = (raw.get("session_id") or uuid4().hex, str(raw.get("mode", "normal")), raw["turns"]) if isinstance(raw, dict) else (uuid4().hex, "normal", raw)
-            return sid, [TurnRecord(_deserialize_messages(t["messages"]), t.get("turn_id") or uuid4().hex) for t in turns], mode
+            if isinstance(raw, dict):
+                sid = raw.get("session_id") or uuid4().hex
+                mode = str(raw.get("mode", "normal"))
+                turns = raw["turns"]
+                raw_compactions = raw.get("compactions") or []
+            else:
+                sid, mode, turns, raw_compactions = uuid4().hex, "normal", raw, []
+            compactions = [
+                CompactionNode.from_dict(c) for c in raw_compactions if isinstance(c, dict) and c.get("summary")
+            ]
+            return (
+                sid,
+                [TurnRecord(_deserialize_messages(t["messages"]), t.get("turn_id") or uuid4().hex) for t in turns],
+                mode,
+                compactions,
+            )
         except (OSError, ValueError, KeyError, TypeError) as error:
             raise RuntimeError(f"无法恢复会话历史 {path}: {error}") from error
 
