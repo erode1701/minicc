@@ -212,6 +212,7 @@ def run_interactive_menu(
     on_key_action: Callable[[str, MenuItem, int], str | MenuOutcome | None] | None = None,
     initial_index: int = 0,
     erase_when_done: bool = True,
+    full_screen: bool = True,
     input_stream=None,
     output_stream=None,
 ) -> MenuOutcome | None:
@@ -353,8 +354,8 @@ def run_interactive_menu(
         key_bindings=kb,
         style=TUI_STYLE,
         mouse_support=True,
-        full_screen=False,
-        erase_when_done=erase_when_done,
+        full_screen=full_screen,
+        erase_when_done=(False if full_screen else erase_when_done),
         input=input_stream,
         output=output_stream,
     )

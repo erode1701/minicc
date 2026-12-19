@@ -5,18 +5,22 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
+import io
 import json
 import os
 from pathlib import Path
 import queue
+import re
 import shutil
 import sys
 import threading
+import time
 
-from prompt_toolkit.application import Application
+from prompt_toolkit.application import Application, get_app_or_none
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.document import Document
-from prompt_toolkit.formatted_text import FormattedText
+from prompt_toolkit.filters import Condition
+from prompt_toolkit.formatted_text import ANSI, FormattedText, to_formatted_text
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import (
@@ -27,7 +31,7 @@ from prompt_toolkit.layout import (
     Window,
 )
 from prompt_toolkit.layout.controls import FormattedTextControl
-from prompt_toolkit.patch_stdout import patch_stdout
+from prompt_toolkit.mouse_events import MouseEvent, MouseEventType
 from prompt_toolkit.shortcuts import prompt as pt_prompt
 from prompt_toolkit.utils import get_cwidth
 from rich import box
@@ -144,6 +148,7 @@ class ToolDisplayController:
 
 _EXPAND_SENTINEL = "\x00__MINICC_EXPAND__"
 _EVENT_SENTINEL = "\x00__MINICC_EVENT__"
+_OSC8_RE = re.compile(r"\x1b\]8;[^\x07\x1b]*(?:\x07|\x1b\\)")
 
 _MINICC_LOGO_LINES: tuple[str, ...] = (
     "███╗   ███╗██╗███╗   ██╗██╗ ██████╗ ██████╗",
@@ -185,8 +190,9 @@ def _build_startup_banner(
     cwd: Path,
     trace_html_path: Path | None,
     trace_path: Path | None,
+    width: int | None = None,
 ) -> Text:
-    cols = shutil.get_terminal_size((80, 24)).columns
+    cols = width if width is not None else shutil.get_terminal_size((80, 24)).columns
     body = Text()
     if cols >= 52:
         for line in _MINICC_LOGO_LINES:
@@ -219,8 +225,155 @@ def _format_model_display(active_model: str, models: dict[str, str] | None = Non
     return f"{raw} [{active_model}]" if raw and raw != active_model else active_model
 
 
+class _TranscriptBuffer:
+    """Thread-safe transcript store that re-renders Rich objects cleanly on every terminal resize."""
+
+    def __init__(self, *, color: bool = True) -> None:
+        self._color = color
+        self._lock = threading.Lock()
+        self._entries: list[tuple[str, object]] = []
+        self._revision = 0
+        self._cache_key: tuple[int, int, bool] | None = None
+        self._cache_lines: list[list[tuple[str, str]]] = []
+        self._on_change: Callable[[], None] | None = None
+
+    def set_on_change(self, callback: Callable[[], None] | None) -> None:
+        with self._lock:
+            self._on_change = callback
+
+    def _notify(self) -> None:
+        with self._lock:
+            cb = self._on_change
+        if cb is not None:
+            cb()
+
+    def append(self, renderable: object) -> None:
+        with self._lock:
+            self._entries.append(("rich", renderable))
+            self._revision += 1
+        self._notify()
+
+    def append_user_message(self, text: str) -> None:
+        cleaned = _printable(text).strip()
+        if not cleaned:
+            return
+        with self._lock:
+            self._entries.append(("user_bar", cleaned))
+            self._revision += 1
+        self._notify()
+
+    def append_markdown(self, text: str) -> None:
+        cleaned = _printable(text).strip()
+        if not cleaned:
+            return
+        with self._lock:
+            self._entries.append(("markdown", cleaned))
+            self._revision += 1
+        self._notify()
+
+    def append_text(self, text: str, *, style: str = "") -> None:
+        with self._lock:
+            self._entries.append(("rich", Text(text, style=style) if style else Text(text)))
+            self._revision += 1
+        self._notify()
+
+    def append_dynamic(self, factory: Callable[[int], object]) -> None:
+        with self._lock:
+            self._entries.append(("dynamic", factory))
+            self._revision += 1
+        self._notify()
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._revision += 1
+        self._notify()
+
+    def render_lines(self, width: int, *, color: bool | None = None) -> list[list[tuple[str, str]]]:
+        w = max(1, width)
+        use_color = self._color if color is None else color
+        with self._lock:
+            key = (self._revision, w, use_color)
+            if self._cache_key == key:
+                return self._cache_lines
+            entries = list(self._entries)
+            revision = self._revision
+
+        buf = io.StringIO()
+        console = Console(
+            file=buf,
+            width=w,
+            force_terminal=use_color,
+            no_color=not use_color,
+            highlight=False,
+            soft_wrap=False,
+            theme=CLAUDE_CODE_THEME,
+        )
+        for kind, payload in entries:
+            if kind == "user_bar":
+                raw = f"❯ {payload}"
+                if use_color:
+                    padded_lines = []
+                    for raw_ln in raw.split("\n"):
+                        ln_w = sum(max(0, get_cwidth(ch)) for ch in raw_ln)
+                        rem = ln_w % w if ln_w >= w else ln_w
+                        pad = (w - rem) if (ln_w == 0 or rem > 0) else 0
+                        padded_lines.append(raw_ln + " " * pad)
+                    console.print(Text("\n".join(padded_lines), style="#e5e5e5 on #262626"))
+                else:
+                    console.print(Text(raw))
+            elif kind == "markdown":
+                console.print()
+                console.print("[#e5e5e5]●[/]")
+                console.print(Markdown(str(payload)))
+                console.print()
+            elif kind == "dynamic":
+                console.print(payload(w))  # type: ignore[misc]
+            else:
+                console.print(payload)  # type: ignore[arg-type]
+
+        raw_lines = buf.getvalue().splitlines()
+        rendered: list[list[tuple[str, str]]] = [
+            list(to_formatted_text(ANSI(_OSC8_RE.sub("", ln)))) if use_color else [("", ln)]
+            for ln in raw_lines
+        ]
+        with self._lock:
+            if self._revision == revision:
+                self._cache_key = (revision, w, use_color)
+                self._cache_lines = rendered
+        return rendered
+
+
+@dataclass
+class _InlinePrompt:
+    title: str
+    preview: str
+    options: list[tuple[str, str]]
+    on_choice: Callable[[str], None]
+    cancel_key: str = "no"
+    selected: int = 0
+    elevated: bool = False
+
+
+class _TranscriptControl(FormattedTextControl):
+    """FormattedTextControl that routes mouse wheel events strictly to the transcript pane."""
+
+    def __init__(self, text, on_scroll: Callable[[int], None], **kwargs) -> None:
+        super().__init__(text, **kwargs)
+        self._on_scroll = on_scroll
+
+    def mouse_handler(self, mouse_event: MouseEvent):
+        if mouse_event.event_type == MouseEventType.SCROLL_UP:
+            self._on_scroll(3)
+            return None
+        if mouse_event.event_type == MouseEventType.SCROLL_DOWN:
+            self._on_scroll(-3)
+            return None
+        return NotImplemented
+
+
 class TerminalInput:
-    """Compact 4-line input bar that stays glued together and live while streaming outputs above."""
+    """Persistent full-screen TUI with a mouse-scrollable transcript above a Claude Code-style input dock."""
 
     def __init__(
         self,
@@ -231,27 +384,92 @@ class TerminalInput:
         mode_getter: Callable[[], str] | None = None,
         tool_display: ToolDisplayController | None = None,
         on_toggle_expand: Callable[[], None] | None = None,
+        transcript: _TranscriptBuffer | None = None,
+        on_submit: Callable[[str], str | None] | None = None,
+        on_event: Callable[[], None] | None = None,
+        on_interrupt: Callable[[], None] | None = None,
+        is_busy: Callable[[], bool] | None = None,
     ) -> None:
         self.permission_mode, self.active_model, self.models = permission_mode, active_model, models or {}
         self.mode_getter, self.tool_display, self.on_toggle_expand = mode_getter, tool_display, on_toggle_expand
+        self.transcript = transcript
+        self.on_submit = on_submit
+        self.on_event = on_event
+        self.on_interrupt = on_interrupt
+        self.is_busy = is_busy
         self.transient_notice = ""
         self.activity_text = ""
         self.queued_count = 0
         self._draft_text = ""
+        self._scroll_offset = 0
+        self._active_prompt: _InlinePrompt | None = None
         self._app: Application[str] | None = None
         self._event_pending = False
         self._lock = threading.Lock()
+        if self.transcript is not None:
+            self.transcript.set_on_change(self.refresh)
+
+    def show_inline_prompt(self, prompt: _InlinePrompt) -> None:
+        self._active_prompt = prompt
+        self._scroll_offset = 0
+        self.refresh()
+
+    def clear_inline_prompt(self) -> None:
+        self._active_prompt = None
+        self.refresh()
+
+    def _inline_prompt_lines(self) -> list[list[tuple[str, str]]]:
+        p = self._active_prompt
+        if p is None:
+            return []
+        width = self._line_width()
+        title_style = "bold #ef4444" if p.elevated else "class:toolbar.perm.auto"
+        lines: list[list[tuple[str, str]]] = [[(title_style, f" {p.title}")]]
+        preview_lines = [ln for ln in _printable(p.preview).splitlines() if ln.strip()][:4]
+        for ln in preview_lines:
+            clipped = ln if len(ln) <= max(10, width - 4) else ln[: max(7, width - 7)] + "..."
+            lines.append([("class:meta", f"   {clipped}")])
+        lines.append([("", "")])
+        for idx, (_key, label) in enumerate(p.options):
+            num = idx + 1
+            if idx == p.selected:
+                lines.append([("class:toolbar.model", f" ❯ {num}. {label}")])
+            else:
+                lines.append([("class:meta", f"   {num}. {label}")])
+        return lines
+
+    def _inline_prompt_fragments(self) -> FormattedText:
+        lines = self._inline_prompt_lines()
+        if not lines:
+            return FormattedText([])
+        frags: list[tuple[str, str]] = []
+        for idx, ln in enumerate(lines):
+            if idx > 0:
+                frags.append(("", "\n"))
+            frags.extend(ln)
+        return FormattedText(frags)
 
     @property
     def model_display(self) -> str:
         return _format_model_display(self.active_model, self.models)
 
     @staticmethod
-    def _line_width() -> int:
-        return max(40, shutil.get_terminal_size((80, 24)).columns)
+    def _terminal_size() -> tuple[int, int]:
+        app = get_app_or_none()
+        if app is not None:
+            try:
+                sz = app.output.get_size()
+                return max(1, sz.columns), max(1, sz.rows)
+            except Exception:
+                pass
+        sz = shutil.get_terminal_size((80, 24))
+        return max(1, sz.columns), max(1, sz.lines)
 
-    def set_activity(self, text: str) -> None:
-        self.activity_text = text
+    @classmethod
+    def _line_width(cls) -> int:
+        return cls._terminal_size()[0]
+
+    def refresh(self) -> None:
         with self._lock:
             app = self._app
         if app is not None and app.is_running:
@@ -264,12 +482,33 @@ class TerminalInput:
             else:
                 app.invalidate()
 
+    def set_activity(self, text: str) -> None:
+        self.activity_text = text
+        self.refresh()
+
     def wake_for_event(self) -> None:
         with self._lock:
-            self._event_pending = True
             app = self._app
-        if app is None or not app.is_running:
+            if app is None or not app.is_running:
+                self._event_pending = True
+                return
+        if self.on_event is not None:
+            def _dispatch() -> None:
+                self.on_event()
+                if app.is_running:
+                    app.invalidate()
+            loop = getattr(app, "loop", None)
+            if loop is not None:
+                try:
+                    loop.call_soon_threadsafe(_dispatch)
+                except RuntimeError:
+                    with self._lock:
+                        self._event_pending = True
+            else:
+                _dispatch()
             return
+        with self._lock:
+            self._event_pending = True
         def _exit() -> None:
             if app.is_running:
                 app.exit(result=_EVENT_SENTINEL)
@@ -282,20 +521,41 @@ class TerminalInput:
         else:
             _exit()
 
+    def exit_for_modal(self, sentinel: str) -> None:
+        with self._lock:
+            app = self._app
+        if app is not None and app.is_running:
+            app.exit(result=sentinel)
+
     def _rule_line(self) -> FormattedText:
         return FormattedText([("class:prompt.box", "─" * self._line_width())])
 
     def _status_line(self) -> FormattedText:
+        if self._active_prompt is not None:
+            n = len(self._active_prompt.options)
+            return FormattedText([
+                ("class:toolbar.model", " ↑/↓ 选择 "),
+                ("class:toolbar.sep", "·"),
+                ("class:toolbar.tools", f" Enter 确认 · 1-{n} 快捷 · Esc 拒绝 "),
+            ])
         auto = self.permission_mode.auto_approve
         perm_label = "▸▸ auto mode on" if auto else "▸ default mode"
-        run_mode = self.mode_getter() if self.mode_getter else "normal"
-        tool_state = "展开" if (self.tool_display and self.tool_display.expanded) else "折叠"
-        fragments: list[tuple[str, str]] = [
-            ("class:toolbar.perm.auto" if auto else "class:toolbar.perm.default", f" {perm_label} "),
-            ("class:toolbar.sep", "·"), (f"class:toolbar.mode.{run_mode}", f" {run_mode} "),
-            ("class:toolbar.sep", "·"), ("class:toolbar.model", f" {self.model_display or '未选择'} "),
-            ("class:toolbar.sep", "·"), ("class:toolbar.tools", f" 工具:{tool_state} (Ctrl+O) · Shift+Tab 切权限 · / 菜单 "),
-        ]
+        busy = self.is_busy() if self.is_busy is not None else False
+        if busy:
+            fragments: list[tuple[str, str]] = [
+                ("class:toolbar.perm.auto" if auto else "class:toolbar.perm.default", f" {perm_label} (shift+tab to cycle) "),
+                ("class:toolbar.sep", "·"),
+                ("class:toolbar.tools", " esc to interrupt "),
+            ]
+        else:
+            run_mode = self.mode_getter() if self.mode_getter else "normal"
+            tool_state = "展开" if (self.tool_display and self.tool_display.expanded) else "折叠"
+            fragments = [
+                ("class:toolbar.perm.auto" if auto else "class:toolbar.perm.default", f" {perm_label} "),
+                ("class:toolbar.sep", "·"), (f"class:toolbar.mode.{run_mode}", f" {run_mode} "),
+                ("class:toolbar.sep", "·"), ("class:toolbar.model", f" {self.model_display or '未选择'} "),
+                ("class:toolbar.sep", "·"), ("class:toolbar.tools", f" 工具:{tool_state} (Ctrl+O) · / 菜单 "),
+            ]
         if self.queued_count > 0:
             fragments.extend([("class:toolbar.sep", "·"), ("class:toolbar.perm.auto", f" 已排队:{self.queued_count} ")])
         if self.transient_notice:
@@ -309,7 +569,7 @@ class TerminalInput:
         snippet = self.activity_text.replace("\n", " ")
         if len(snippet) > width - 2:
             snippet = snippet[: max(1, width - 5)] + "..."
-        return FormattedText([("class:meta", snippet)])
+        return FormattedText([("class:toolbar.perm.auto", f" {snippet}")])
 
     def read(self, prompt: str | None = None) -> str:
         with disable_tty_vdiscard():
@@ -318,11 +578,47 @@ class TerminalInput:
             with self._lock:
                 if self._event_pending:
                     self._event_pending = False
-                    return _EVENT_SENTINEL
+                    if self.on_event is None:
+                        return _EVENT_SENTINEL
+            if self.on_event is not None:
+                self.on_event()
 
             buf = Buffer(document=Document(self._draft_text, len(self._draft_text)))
             kb = KeyBindings()
+            prompt_active = Condition(lambda: self._active_prompt is not None)
             kb.add(Keys.BackTab)(lambda e: (self.permission_mode.toggle(), e.app.invalidate()))
+
+            def _resolve_prompt(key: str, event) -> None:
+                p = self._active_prompt
+                if p is None:
+                    return
+                self._active_prompt = None
+                p.on_choice(key)
+                event.app.invalidate()
+
+            @kb.add("up", filter=prompt_active)
+            @kb.add("k", filter=prompt_active)
+            def _prompt_up(event) -> None:
+                p = self._active_prompt
+                if p is not None and p.options:
+                    p.selected = (p.selected - 1) % len(p.options)
+                    event.app.invalidate()
+
+            @kb.add("down", filter=prompt_active)
+            @kb.add("j", filter=prompt_active)
+            def _prompt_down(event) -> None:
+                p = self._active_prompt
+                if p is not None and p.options:
+                    p.selected = (p.selected + 1) % len(p.options)
+                    event.app.invalidate()
+
+            for _digit in "123456789":
+                @kb.add(_digit, filter=prompt_active)
+                def _prompt_digit(event, d=_digit) -> None:
+                    p = self._active_prompt
+                    idx = int(d) - 1
+                    if p is not None and 0 <= idx < len(p.options):
+                        _resolve_prompt(p.options[idx][0], event)
 
             def _matching_commands() -> list[tuple[str, str]]:
                 raw = buf.text.lstrip()
@@ -353,6 +649,8 @@ class TerminalInput:
 
             @kb.add("c-o")
             def _toggle_expand(event) -> None:
+                if self._active_prompt is not None:
+                    return
                 self._draft_text = buf.text
                 if self.on_toggle_expand is not None:
                     self.on_toggle_expand()
@@ -363,24 +661,114 @@ class TerminalInput:
                 self.transient_notice = f"工具默认显示已切换为{'展开' if expanded else '折叠'}（当前尚无调用记录）"
                 event.app.invalidate()
 
+            @kb.add("escape")
+            def _esc_interrupt(event) -> None:
+                if self._active_prompt is not None:
+                    _resolve_prompt(self._active_prompt.cancel_key, event)
+                    return
+                if self.is_busy is not None and self.is_busy() and self.on_interrupt is not None:
+                    self.on_interrupt()
+                    event.app.invalidate()
+
             @kb.add("enter")
             def _submit(event) -> None:
+                if self._active_prompt is not None:
+                    p = self._active_prompt
+                    _resolve_prompt(p.options[p.selected][0], event)
+                    return
                 self._draft_text = ""
                 text = buf.text
                 self.transient_notice = ""
+                self._scroll_offset = 0
+                if self.on_submit is not None:
+                    buf.document = Document("", 0)
+                    action = self.on_submit(text)
+                    if action is not None:
+                        event.app.exit(result=action)
+                    else:
+                        event.app.invalidate()
+                    return
                 event.app.exit(result=text)
 
             @kb.add("c-c")
             def _ctrl_c(event) -> None:
                 self._draft_text = ""
+                self._active_prompt = None
                 event.app.exit(exception=KeyboardInterrupt())
 
             @kb.add("c-d")
             def _ctrl_d(event) -> None:
-                if buf.text:
+                if self._active_prompt is not None or buf.text:
                     return
                 self._draft_text = ""
                 event.app.exit(exception=EOFError())
+
+            def _estimate_input_rows(width: int) -> int:
+                usable = max(1, width - 2)
+                rows_used = 0
+                for raw_ln in (buf.text or "").replace("\t", "    ").split("\n"):
+                    ln_w = sum(max(0, get_cwidth(ch)) for ch in raw_ln)
+                    rows_used += max(1, (ln_w + usable - 1) // usable)
+                return min(6, max(1, rows_used))
+
+            def _viewport_rows() -> int:
+                cols, rows = self._terminal_size()
+                body_rows = (
+                    len(self._inline_prompt_lines())
+                    if self._active_prompt is not None
+                    else _estimate_input_rows(cols)
+                )
+                overhead = (
+                    (1 if self.activity_text else 0)
+                    + 1  # breathing row above top rule
+                    + 1  # top rule
+                    + body_rows
+                    + 1  # bottom rule
+                    + 1  # breathing row below bottom rule
+                    + 1  # status line
+                    + (0 if self._active_prompt is not None else len(_matching_commands()))
+                )
+                return max(1, rows - overhead)
+
+            def _scroll_by(delta: int) -> None:
+                if self.transcript is None:
+                    return
+                cols, _ = self._terminal_size()
+                total = len(self.transcript.render_lines(cols))
+                vrows = _viewport_rows()
+                max_offset = max(0, total - vrows)
+                self._scroll_offset = max(0, min(max_offset, self._scroll_offset + delta))
+                self.refresh()
+
+            def _transcript_fragments() -> FormattedText:
+                if self.transcript is None:
+                    return FormattedText([])
+                cols, _ = self._terminal_size()
+                lines = self.transcript.render_lines(cols)
+                vrows = _viewport_rows()
+                if len(lines) <= vrows:
+                    self._scroll_offset = 0
+                    visible = lines
+                else:
+                    max_offset = len(lines) - vrows
+                    self._scroll_offset = max(0, min(self._scroll_offset, max_offset))
+                    end = len(lines) - self._scroll_offset
+                    start = max(0, end - vrows)
+                    visible = lines[start:end]
+                frags: list[tuple[str, str]] = []
+                for idx, ln in enumerate(visible):
+                    if idx > 0:
+                        frags.append(("", "\n"))
+                    frags.extend(ln)
+                return FormattedText(frags)
+
+            @kb.add("pageup")
+            def _scroll_up(event) -> None:
+                _scroll_by(max(1, _viewport_rows() - 2))
+
+            @kb.add("pagedown")
+            def _scroll_down(event) -> None:
+                _scroll_by(-max(1, _viewport_rows() - 2))
 
             def _line_prefix(line_number: int, wrap_count: int) -> FormattedText:
                 if line_number == 0 and wrap_count == 0:
@@ -390,8 +778,13 @@ class TerminalInput:
             input_win = Window(
                 content=BufferControl(buffer=buf),
                 get_line_prefix=_line_prefix,
-                height=Dimension(min=1, max=6),
+                height=lambda: Dimension.exact(0) if self._active_prompt is not None else Dimension(min=1, max=6),
                 wrap_lines=True,
+            )
+            prompt_win = Window(
+                content=FormattedTextControl(self._inline_prompt_fragments),
+                height=lambda: Dimension.exact(len(self._inline_prompt_lines())),
+                always_hide_cursor=True,
             )
             activity_win = Window(
                 content=FormattedTextControl(self._activity_line),
@@ -399,27 +792,45 @@ class TerminalInput:
             )
             completions_win = Window(
                 content=FormattedTextControl(_completion_lines),
-                height=lambda: Dimension.exact(len(_matching_commands())),
+                height=lambda: Dimension.exact(0 if self._active_prompt is not None else len(_matching_commands())),
             )
-            root = HSplit([
+            dock_children = [
                 activity_win,
+                Window(content=FormattedTextControl(lambda: FormattedText([])), height=1),
                 Window(content=FormattedTextControl(self._rule_line), height=1),
+                prompt_win,
                 input_win,
                 Window(content=FormattedTextControl(self._rule_line), height=1),
+                Window(content=FormattedTextControl(lambda: FormattedText([])), height=1),
                 Window(content=FormattedTextControl(self._status_line), height=1),
                 completions_win,
-            ])
+            ]
+            use_full_screen = self.transcript is not None
+            if use_full_screen:
+                transcript_win = Window(
+                    content=_TranscriptControl(_transcript_fragments, _scroll_by),
+                    height=Dimension(weight=1),
+                    always_hide_cursor=True,
+                    wrap_lines=False,
+                )
+                root = HSplit([transcript_win, *dock_children])
+            else:
+                root = HSplit(dock_children)
             app: Application[str] = Application(
                 layout=Layout(root, focused_element=input_win),
                 key_bindings=kb,
                 style=TUI_STYLE,
-                full_screen=False,
-                erase_when_done=True,
+                full_screen=use_full_screen,
+                mouse_support=use_full_screen,
+                erase_when_done=not use_full_screen,
             )
             with self._lock:
                 if self._event_pending:
                     self._event_pending = False
-                    return _EVENT_SENTINEL
+                    if self.on_event is None:
+                        return _EVENT_SENTINEL
+            if self.on_event is not None:
+                self.on_event()
                 self._app = app
             try:
                 result = app.run()
@@ -444,9 +855,12 @@ def _console(*, color: bool | None = None, file=None) -> Console:
     return Console(file=out, force_terminal=enabled, no_color=not enabled, highlight=False, soft_wrap=True, theme=CLAUDE_CODE_THEME)
 
 
-def _echo_user_message(text: str, *, color: bool) -> None:
+def _echo_user_message(text: str, *, color: bool, transcript: _TranscriptBuffer | None = None) -> None:
     """Print the submitted user prompt as a calm Claude Code-style shaded bar above the reply."""
     if not text.strip():
+        return
+    if transcript is not None:
+        transcript.append_user_message(text)
         return
     if not color:
         print(f"❯ {text}", flush=True)
@@ -494,38 +908,63 @@ def _summarize_tool_output(result: ToolResult) -> str:
     return f"{head} (共 {len(lines)} 行)" if len(lines) > 1 else head
 
 
-def _print_tool_start(call: ToolCall, arguments: dict, *, color: bool, display: ToolDisplayController | None = None) -> None:
+def _print_tool_start(
+    call: ToolCall, arguments: dict, *, color: bool, display: ToolDisplayController | None = None,
+    transcript: _TranscriptBuffer | None = None,
+) -> None:
     if display is not None:
         display.record_start(call, arguments)
     if color and not (display and display.expanded):
         return
     params = json.dumps(arguments, ensure_ascii=False, indent=2)
     if color:
-        _console(color=True).print(Panel(Syntax(params, "json", theme="ansi_dark", word_wrap=True), title=f"[bold #e5e5e5]{call.name}[/]", title_align="left", border_style="#525252", box=box.ROUNDED, padding=(0, 1)))
+        panel = Panel(Syntax(params, "json", theme="ansi_dark", word_wrap=True), title=f"[bold #e5e5e5]{call.name}[/]", title_align="left", border_style="#525252", box=box.ROUNDED, padding=(0, 1))
+        if transcript is not None:
+            transcript.append(panel)
+        else:
+            _console(color=True).print(panel)
+    elif transcript is not None:
+        transcript.append_text(f"[Tool] {call.name}\n{params}")
     else:
         print(f"[Tool] {call.name}\n{params}", flush=True)
 
 
-def _print_tool_result(call: ToolCall, result: ToolResult, *, color: bool, display: ToolDisplayController | None = None) -> None:
+def _print_tool_result(
+    call: ToolCall, result: ToolResult, *, color: bool, display: ToolDisplayController | None = None,
+    transcript: _TranscriptBuffer | None = None,
+) -> None:
     entry = display.record_result(call, result) if display is not None else ToolLogEntry(call, {}, result)
     content, ok = _printable(result.content), result.error_code is None
     if color and not (display and display.expanded):
         arg_s, out_s = _summarize_tool_args(entry.arguments), _summarize_tool_output(result)
         call_repr = f"{call.name}({arg_s})" if arg_s else call.name
-        _console(color=True).print(
+        line = (
             f"  [#e5e5e5]▸ {call_repr}[/] [#737373]· {out_s} (Ctrl+O 展开)[/]"
             if ok else f"  [#ef4444]▸ {call_repr} [{result.error_code}][/] [#737373]· {out_s} (Ctrl+O 展开)[/]"
         )
+        if transcript is not None:
+            transcript.append(line)
+        else:
+            _console(color=True).print(line)
         return
     if color:
-        _console(color=True).print(Panel(
+        panel = Panel(
             Text(content or "（空结果）", style="#d4d4d4" if ok else "#fca5a5"),
             title=f"[bold #e5e5e5]{call.name} · 完成[/]" if ok else f"[bold #ef4444]{call.name} · {result.error_code}[/]",
             title_align="left", border_style="#525252" if ok else "#991b1b", box=box.ROUNDED, padding=(0, 1),
-        ))
+        )
+        if transcript is not None:
+            transcript.append(panel)
+        else:
+            _console(color=True).print(panel)
         return
-    print(f"[Tool ✓] {call.name} 成功" if ok else f"[Tool ✗] {call.name} 失败 [{result.error_code}]", flush=True)
-    print("  " + (content.replace("\n", "\n  ") if content else "（空结果）"), flush=True)
+    header = f"[Tool ✓] {call.name} 成功" if ok else f"[Tool ✗] {call.name} 失败 [{result.error_code}]"
+    body = "  " + (content.replace("\n", "\n  ") if content else "（空结果）")
+    if transcript is not None:
+        transcript.append_text(f"{header}\n{body}")
+    else:
+        print(header, flush=True)
+        print(body, flush=True)
 
 
 def _show_tool_inspector(display: ToolDisplayController, *, color: bool) -> None:
@@ -607,9 +1046,17 @@ def _print_assistant_markdown(console: Console, text: str) -> None:
 class _StreamPrinter:
     """Updates live status preview while streaming and prints borderless Markdown once on completion."""
 
-    def __init__(self, *, color: bool, on_activity: Callable[[str], None] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        color: bool,
+        on_activity: Callable[[str], None] | None = None,
+        transcript: _TranscriptBuffer | None = None,
+    ) -> None:
         self._color = color
         self._on_activity = on_activity
+        self._transcript = transcript
+        self._lock = threading.Lock()
         self._chunks: list[str] = []
         self._active = False
         self._live: Live | None = None
@@ -633,85 +1080,104 @@ class _StreamPrinter:
     def _emit_final(self, text: str) -> None:
         if self._on_activity is not None:
             self._on_activity("")
+        if self._transcript is not None:
+            self._transcript.append_markdown(text)
+            return
         console = self._live_console or _console(color=True)
         self._live_console = None
         _print_assistant_markdown(console, text)
 
     def reset(self) -> None:
-        self._stop_live()
-        self._live_console = None
-        self._chunks.clear()
-        self._active = False
+        with self._lock:
+            self._stop_live()
+            self._live_console = None
+            self._chunks.clear()
+            self._active = False
         if self._on_activity is not None:
             self._on_activity("")
 
     def on_delta(self, text: str) -> None:
         if not text:
             return
-        self._chunks.append(text)
-        if self._on_activity is not None:
-            self._active = True
-            joined = "".join(self._chunks)
-            last_line = next((ln.strip() for ln in reversed(joined.splitlines()) if ln.strip()), "")
-            self._on_activity(f"● 生成中 ({len(joined)} 字) {last_line}")
-            return
-        if self._color:
-            if not self._active:
+        activity_msg = ""
+        with self._lock:
+            self._chunks.append(text)
+            if self._on_activity is not None:
                 self._active = True
-                self._live_console = _console(color=True)
-                self._live = Live(
-                    self._preview("".join(self._chunks)),
-                    console=self._live_console,
-                    auto_refresh=False,
-                    transient=True,
-                    vertical_overflow="ellipsis",
-                )
-                self._live.start()
-            elif self._live is not None:
-                self._live.update(self._preview("".join(self._chunks)), refresh=True)
-            return
-        if not self._active:
-            self._active = True
-            sys.stdout.write("MiniCC › ")
-        sys.stdout.write(text)
-        sys.stdout.flush()
+                joined = "".join(self._chunks)
+                last_line = next((ln.strip() for ln in reversed(joined.splitlines()) if ln.strip()), "")
+                activity_msg = f"● 生成中 ({len(joined)} 字) {last_line}"
+            elif self._color:
+                if not self._active:
+                    self._active = True
+                    self._live_console = _console(color=True)
+                    self._live = Live(
+                        self._preview("".join(self._chunks)),
+                        console=self._live_console,
+                        auto_refresh=False,
+                        transient=True,
+                        vertical_overflow="ellipsis",
+                    )
+                    self._live.start()
+                elif self._live is not None:
+                    self._live.update(self._preview("".join(self._chunks)), refresh=True)
+                return
+            else:
+                if not self._active:
+                    self._active = True
+                    sys.stdout.write("MiniCC › ")
+                sys.stdout.write(text)
+                sys.stdout.flush()
+                return
+        if activity_msg and self._on_activity is not None:
+            self._on_activity(activity_msg)
 
     def flush_line(self) -> None:
-        if not self._active:
-            return
-        text = "".join(self._chunks)
-        if self._on_activity is not None:
+        with self._lock:
+            if not self._active:
+                return
+            text = "".join(self._chunks)
+            has_activity = self._on_activity is not None
+            live = self._live
+            if live is not None:
+                self._stop_live()
+            self._chunks.clear()
+            self._active = False
+        if has_activity and self._on_activity is not None:
             self._on_activity("")
-            _print_assistant_markdown(_console(color=self._color), text)
-        elif self._live is not None:
-            self._stop_live()
+            if self._transcript is not None:
+                self._transcript.append_markdown(text)
+            else:
+                _print_assistant_markdown(_console(color=self._color), text)
+        elif live is not None:
             self._emit_final(text)
         else:
             sys.stdout.write("\n")
             sys.stdout.flush()
-        self._chunks.clear()
-        self._active = False
 
     def finish_if_matches(self, final_text: str) -> bool:
-        if not self._active:
-            return False
-        streamed = "".join(self._chunks)
-        if self._on_activity is not None:
+        with self._lock:
+            if not self._active:
+                return False
+            streamed = "".join(self._chunks)
+            has_activity = self._on_activity is not None
+            live = self._live
+            if live is not None:
+                self._stop_live()
+            self._chunks.clear()
+            self._active = False
+        if has_activity and self._on_activity is not None:
             self._on_activity("")
-            _print_assistant_markdown(_console(color=self._color), final_text)
-            self._chunks.clear()
-            self._active = False
+            if self._transcript is not None:
+                self._transcript.append_markdown(final_text)
+            else:
+                _print_assistant_markdown(_console(color=self._color), final_text)
             return True
-        if self._live is not None:
-            self._stop_live()
+        if live is not None:
             self._emit_final(final_text)
-            self._chunks.clear()
-            self._active = False
             return True
         sys.stdout.write("\n")
         sys.stdout.flush()
-        self._chunks.clear()
-        self._active = False
         return streamed == final_text
 
 
@@ -719,6 +1185,7 @@ def show_result(
     session: ChatSession, result: str | TurnPause, *,
     permission_mode: PermissionModeController | None = None, read_input: Callable[[str], str] | None = None,
     stream_printer: _StreamPrinter | None = None,
+    transcript: _TranscriptBuffer | None = None,
 ) -> None:
     console, rich = _console(), sys.stdout.isatty()
     while isinstance(result, (ApprovalRequest, ClarificationRequest)):
@@ -810,12 +1277,16 @@ def show_result(
         if stream_printer is not None:
             stream_printer.flush_line()
         msg = f"{result.message}\n输入 /retry 重试、/model 切换模型后重试，或 /cancel 结束本轮。"
-        if rich:
+        if transcript is not None:
+            transcript.append(Panel(Text(msg), title="[bold #f59e0b]⏸ 本轮暂停[/]", border_style="#f59e0b", box=box.ROUNDED))
+        elif rich:
             _console(file=sys.stderr).print(Panel(Text(msg), title="[bold #f59e0b]⏸ 本轮暂停[/]", border_style="#f59e0b", box=box.ROUNDED))
         else:
             print(msg.replace("\n", " "), file=sys.stderr)
     elif stream_printer is not None and stream_printer.finish_if_matches(result):
         return
+    elif transcript is not None:
+        transcript.append_markdown(result)
     elif rich:
         _print_assistant_markdown(console, result)
     else:
@@ -832,54 +1303,64 @@ def run_terminal_chat(
     color = terminal and "NO_COLOR" not in os.environ
     permission_mode = PermissionModeController()
     tool_display = ToolDisplayController(expanded=False)
-    terminal_input = TerminalInput(permission_mode, active_model, models=models, mode_getter=lambda: session.mode, tool_display=tool_display) if terminal else None
-    stream_printer = _StreamPrinter(color=color, on_activity=(terminal_input.set_activity if terminal_input else None))
-    read_fn = terminal_input.read if terminal_input else None
-    tools = tool_registry if tool_registry is not None else session.registry
-    session.set_approval_policy(permission_mode.approval_policy if terminal else lambda: "deny")
-    session.set_on_text_delta(stream_printer.on_delta)
-    session.set_tool_observer(lambda call, args: (stream_printer.flush_line(), _print_tool_start(call, args, color=color, display=tool_display)))
-    session.set_tool_result_observer(lambda call, res: (stream_printer.flush_line(), _print_tool_result(call, res, color=color, display=tool_display)))
-
-    alt_screen_active = False
-    warmup_timer: threading.Timer | None = None
-    if terminal:
-        sys.stdout.write("\x1b[?1049h\x1b[2J\x1b[H")
-        sys.stdout.flush()
-        alt_screen_active = True
-        banner_console = _console(color=color)
-        banner_console.print(_build_startup_banner(
-            active_model=active_model,
-            models=models,
-            mode=session.mode,
-            cwd=Path.cwd(),
-            trace_html_path=session.trace_html_path,
-            trace_path=session.trace_path,
-        ))
-        prior = session.recent_display_messages(limit=12)
-        if prior:
-            banner_console.print("[#737373]── 已恢复最近会话记录 ──[/]")
-            for role, content in prior:
-                if role == "user":
-                    _echo_user_message(content, color=color)
-                else:
-                    _print_assistant_markdown(banner_console, content)
-        if session.has_pending_checkpoint:
-            banner_console.print("[bold #f59e0b]⚡ 检测到挂起轮次（checkpoint.json）。输入 /resume 继续处理，或 /cancel 放弃。[/]")
-        # Delay heavy litellm import (~2.2s) so initial screen draw and first keystroke stay instant.
-        warmup_timer = threading.Timer(0.8, warmup_litellm)
-        warmup_timer.daemon = True
-        warmup_timer.start()
-
+    transcript = _TranscriptBuffer(color=color) if terminal else None
     pending_queue: deque[str] = deque()
     turn_events: queue.Queue[tuple[str, object]] = queue.Queue()
+    pending_modal_results: deque[object] = deque()
+    state_lock = threading.Lock()
     worker_thread: threading.Thread | None = None
+    turn_started_at: float | None = None
+    activity_base: list[str] = [""]
+    ticker_stop = threading.Event()
+    ticker_thread: threading.Thread | None = None
+    terminal_input: TerminalInput | None = None
+
+    def _update_activity(raw: str) -> None:
+        with state_lock:
+            activity_base[0] = raw
+            started = turn_started_at
+        if terminal_input is None:
+            return
+        if not raw:
+            terminal_input.set_activity("")
+            return
+        elapsed = int(time.monotonic() - started) if started is not None else 0
+        suffix = f" ({elapsed}s)" if elapsed > 0 else ""
+        terminal_input.set_activity(f"{raw.replace('● ', '✳ ')}{suffix}")
+
+    def _stop_ticker() -> None:
+        nonlocal ticker_thread
+        with state_lock:
+            ticker_stop.set()
+            ticker_thread = None
+
+    def _start_ticker() -> None:
+        nonlocal ticker_thread, ticker_stop
+        _stop_ticker()
+        stop_event = threading.Event()
+        with state_lock:
+            ticker_stop = stop_event
+
+        def _tick() -> None:
+            while not stop_event.wait(1.0):
+                with state_lock:
+                    if worker_thread is None or not activity_base[0]:
+                        return
+                    current_raw = activity_base[0]
+                _update_activity(current_raw)
+
+        t = threading.Thread(target=_tick, name="minicc-tui-ticker", daemon=True)
+        with state_lock:
+            ticker_thread = t
+        t.start()
 
     def _start_bg_turn(starter: Callable[[], str | TurnPause]) -> None:
-        nonlocal worker_thread
-        if terminal_input is not None:
-            terminal_input.set_activity("● 思考中...")
+        nonlocal worker_thread, turn_started_at
+        with state_lock:
+            turn_started_at = time.monotonic()
         stream_printer.reset()
+        _update_activity("✳ 思考中...")
+        _start_ticker()
 
         def _worker() -> None:
             try:
@@ -893,188 +1374,422 @@ def run_terminal_chat(
                 if terminal_input is not None:
                     terminal_input.wake_for_event()
 
-        worker_thread = threading.Thread(target=_worker, name="minicc-turn-worker", daemon=True)
-        worker_thread.start()
+        t = threading.Thread(target=_worker, name="minicc-turn-worker", daemon=True)
+        with state_lock:
+            worker_thread = t
+        t.start()
 
-    def _drain_turn_events() -> None:
-        nonlocal worker_thread
+    def _drain_turn_events(*, allow_modal_exit: bool = False) -> None:
+        nonlocal worker_thread, turn_started_at
         while True:
             try:
                 kind, payload = turn_events.get_nowait()
             except queue.Empty:
                 break
-            if worker_thread is not None:
-                worker_thread.join(timeout=0.5)
+            _stop_ticker()
+            with state_lock:
+                turn_started_at = None
+                wt = worker_thread
                 worker_thread = None
-            if terminal_input is not None:
-                terminal_input.set_activity("")
+            if wt is not None and not wt.is_alive():
+                wt.join(timeout=0)
+            _update_activity("")
             if kind == "err":
                 stream_printer.flush_line()
-                if color:
+                if transcript is not None:
+                    transcript.append(Panel(Text(str(payload)), title="[bold #ef4444]本轮失败[/]", border_style="#ef4444", box=box.ROUNDED))
+                elif color:
                     _console(file=sys.stderr).print(Panel(Text(str(payload)), title="[bold #ef4444]本轮失败[/]", border_style="#ef4444", box=box.ROUNDED))
                 else:
                     print(f"本轮失败。{payload}", file=sys.stderr)
+            elif terminal_input is not None and isinstance(payload, ApprovalRequest):
+                stream_printer.flush_line()
+                title = "高危提权审批 · 需要你的明确批准" if payload.elevated else "需要你的批准"
+                options: list[tuple[str, str]] = [
+                    ("yes", "✓ 批准并执行本次操作"),
+                    ("no", "✗ 拒绝本次操作"),
+                ]
+                if not payload.elevated:
+                    options.append(("auto", "⚡ 批准并切换本会话为 Auto"))
+                options.append(("cancel", "⏹ 结束当前轮次 (/cancel)"))
+
+                def _on_approval(key: str) -> None:
+                    if key == "cancel":
+                        session.cancel()
+                        if transcript is not None:
+                            transcript.append("[#737373]⏹ 已结束当前轮次。[/]")
+                        return
+                    if key == "auto":
+                        permission_mode.set("auto")
+                    approved = key in {"yes", "auto"}
+                    _start_bg_turn(lambda ok=approved: session.answer_approval(ok))
+
+                terminal_input.show_inline_prompt(_InlinePrompt(
+                    title=title,
+                    preview=payload.preview,
+                    options=options,
+                    on_choice=_on_approval,
+                    cancel_key="no",
+                    elevated=bool(payload.elevated),
+                ))
+                return
+            elif terminal_input is not None and isinstance(payload, ClarificationRequest) and payload.options:
+                stream_printer.flush_line()
+                c_options: list[tuple[str, str]] = [(o, o) for o in payload.options]
+                c_options.append(("__cancel__", "⏹ 结束当前轮次 (/cancel)"))
+
+                def _on_clarify(key: str) -> None:
+                    if key == "__cancel__":
+                        session.cancel()
+                        if transcript is not None:
+                            transcript.append("[#737373]⏹ 已结束当前轮次。[/]")
+                        return
+                    _start_bg_turn(lambda ans=key: session.answer_clarification(ans))
+
+                terminal_input.show_inline_prompt(_InlinePrompt(
+                    title=f"澄清问题：{payload.question}",
+                    preview="",
+                    options=c_options,
+                    on_choice=_on_clarify,
+                    cancel_key="__cancel__",
+                ))
+                return
+            elif allow_modal_exit and isinstance(payload, (ApprovalRequest, ClarificationRequest)):
+                pending_modal_results.append(payload)
+                if terminal_input is not None:
+                    terminal_input.exit_for_modal(_EVENT_SENTINEL)
+                return
             else:
-                show_result(session, payload, permission_mode=permission_mode, read_input=read_fn, stream_printer=stream_printer)  # type: ignore[arg-type]
+                show_result(session, payload, permission_mode=permission_mode, read_input=read_fn, stream_printer=stream_printer, transcript=transcript)  # type: ignore[arg-type]
         if worker_thread is None and pending_queue:
             nxt = pending_queue.popleft()
             if terminal_input is not None:
                 terminal_input.queued_count = len(pending_queue)
             if terminal and nxt.strip():
-                _echo_user_message(nxt.strip(), color=color)
+                _echo_user_message(nxt.strip(), color=color, transcript=transcript)
             _start_bg_turn(lambda msg=nxt: session.retry() if msg.strip() == "/retry" else session.send(msg))
 
-    try:
-        stdout_ctx = patch_stdout(raw=True) if terminal else None
-        if stdout_ctx is not None:
-            stdout_ctx.__enter__()
-        try:
-            while True:
-                line = terminal_input.read() if terminal_input else input()
-                if line == _EVENT_SENTINEL:
-                    _drain_turn_events()
-                    continue
-                if line == _EXPAND_SENTINEL:
-                    _show_tool_inspector(tool_display, color=color)
-                    continue
-                command = line.split(maxsplit=1)
-                if not command:
-                    continue
-                cmd, arg = command[0], (command[1].strip() if len(command) == 2 else "")
+    def _handle_interrupt() -> None:
+        if worker_thread is not None:
+            session.request_cancel()
+            if terminal_input is not None:
+                terminal_input.transient_notice = "已请求中断当前轮次"
 
-                if cmd == "/cancel":
-                    print("当前轮次已结束。" if session.cancel() else "当前没有进行中的轮次。")
-                    if worker_thread is not None:
-                        session.request_cancel()
-                    continue
-                if worker_thread is not None and cmd not in {"/expand", "/help", "/context", "/task"}:
-                    pending_queue.append(line)
+    def _handle_inline_submit(line: str) -> str | None:
+        nonlocal active_model
+        command = line.split(maxsplit=1)
+        if not command:
+            return None
+        cmd, arg = command[0], (command[1].strip() if len(command) == 2 else "")
+        if cmd == "/cancel":
+            msg = "当前轮次已结束。" if session.cancel() else "当前没有进行中的轮次。"
+            if terminal_input is not None:
+                terminal_input.transient_notice = msg
+            if worker_thread is not None:
+                session.request_cancel()
+            return None
+        if worker_thread is not None and cmd not in {"/expand", "/help", "/context", "/task"}:
+            pending_queue.append(line)
+            if terminal_input is not None:
+                terminal_input.queued_count = len(pending_queue)
+                terminal_input.transient_notice = f"当前正在输出，已排队 {len(pending_queue)} 条（Esc 可中断）"
+            return None
+        if cmd in {"/expand", "/memory", "/tools", "/tool", "/skill", "/mcp", "/task", "/context", "/help"}:
+            return line
+        if cmd == "/model":
+            if not arg:
+                return line
+            try:
+                select_model(arg)
+            except (ValueError, RuntimeError) as error:
+                if terminal_input is not None:
+                    terminal_input.transient_notice = f"切换失败：{error}"
+            else:
+                active_model = arg
+                suffix = "（输入 /retry 用新模型继续本轮）" if session.has_pending_checkpoint else ""
+                if terminal_input is not None:
+                    terminal_input.active_model = arg
+                    terminal_input.transient_notice = f"已切换到 {_format_model_display(arg, models)}{suffix}"
+            return None
+        if cmd in {"/mode", "/plan", "/goal"}:
+            target_mode = cmd[1:] if cmd in {"/plan", "/goal"} else arg.casefold()
+            if not target_mode:
+                return line
+            if target_mode not in {"normal", "plan", "goal"}:
+                if terminal_input is not None:
+                    terminal_input.transient_notice = f"当前运行模式：{session.mode}。用法：/mode normal|plan|goal"
+                return None
+            session.set_mode(target_mode)
+            if terminal_input is not None:
+                terminal_input.transient_notice = f"模式已切换为 {target_mode.upper()}"
+            extra_prompt = arg if cmd in {"/plan", "/goal"} else ""
+            if extra_prompt:
+                if target_mode == "goal":
+                    TaskStateStore(state_root() / "projects" / project_identity(Path.cwd()) / "task.json").set_goal(extra_prompt)
+                _echo_user_message(extra_prompt, color=color, transcript=transcript)
+                _start_bg_turn(lambda p=extra_prompt: session.send(p))
+            return None
+        if cmd == "/resume":
+            if not session.has_pending_checkpoint or session.pending_pause is None:
+                if terminal_input is not None:
+                    terminal_input.transient_notice = "当前没有挂起的断点轮次。"
+            else:
+                _start_bg_turn(lambda: session.pending_pause)  # type: ignore[arg-type]
+            return None
+        if cmd == "/hitl":
+            target = {"default": "default", "on": "default", "auto": "auto", "off": "auto"}.get(arg.casefold())
+            if target is None:
+                if terminal_input is not None:
+                    terminal_input.transient_notice = "用法：/hitl default|auto"
+            else:
+                permission_mode.set(target)
+                if terminal_input is not None:
+                    terminal_input.transient_notice = f"权限模式已切换为 {permission_mode.mode.upper()}"
+            return None
+        if cmd == "/new":
+            try:
+                session.new_chat()
+                tool_display.entries.clear()
+                if transcript is not None:
+                    transcript.clear()
+                    _populate_banner()
+                if terminal_input is not None:
+                    terminal_input.transient_notice = "已开始新聊天；之前的原始记录已归档，相关 Memory 仍可使用。"
+            except (OSError, RuntimeError) as error:
+                if terminal_input is not None:
+                    terminal_input.transient_notice = str(error)
+            return None
+        if line.strip().casefold() in {"y", "yes", "n", "no"}:
+            if terminal_input is not None:
+                terminal_input.transient_notice = "当前没有待处理的工具审批；这次选择没有发送给模型，也没有批准任何操作。"
+            return None
+        if line.strip():
+            _echo_user_message(line.strip(), color=color, transcript=transcript)
+            _start_bg_turn(lambda msg=line: session.retry() if msg.strip() == "/retry" else session.send(msg))
+        return None
+
+    terminal_input = TerminalInput(
+        permission_mode,
+        active_model,
+        models=models,
+        mode_getter=lambda: session.mode,
+        tool_display=tool_display,
+        transcript=transcript,
+        on_submit=_handle_inline_submit,
+        on_event=lambda: _drain_turn_events(allow_modal_exit=True),
+        on_interrupt=_handle_interrupt,
+        is_busy=lambda: worker_thread is not None,
+    ) if terminal else None
+    stream_printer = _StreamPrinter(
+        color=color,
+        on_activity=(_update_activity if terminal_input else None),
+        transcript=transcript,
+    )
+    read_fn = terminal_input.read if terminal_input else None
+    tools = tool_registry if tool_registry is not None else session.registry
+    session.set_approval_policy(permission_mode.approval_policy if terminal else lambda: "deny")
+    session.set_on_text_delta(stream_printer.on_delta)
+    session.set_tool_observer(lambda call, args: (stream_printer.flush_line(), _print_tool_start(call, args, color=color, display=tool_display, transcript=transcript)))
+    session.set_tool_result_observer(lambda call, res: (stream_printer.flush_line(), _print_tool_result(call, res, color=color, display=tool_display, transcript=transcript)))
+
+    def _populate_banner() -> None:
+        if transcript is None:
+            return
+        transcript.append_dynamic(lambda w: _build_startup_banner(
+            active_model=active_model,
+            models=models,
+            mode=session.mode,
+            cwd=Path.cwd(),
+            trace_html_path=session.trace_html_path,
+            trace_path=session.trace_path,
+            width=w,
+        ))
+
+    warmup_timer: threading.Timer | None = None
+    if terminal and transcript is not None:
+        _populate_banner()
+        prior = session.recent_display_messages(limit=12)
+        if prior:
+            transcript.append("[#737373]── 已恢复最近会话记录 ──[/]")
+            for role, content in prior:
+                if role == "user":
+                    _echo_user_message(content, color=color, transcript=transcript)
+                else:
+                    transcript.append_markdown(content)
+        if session.has_pending_checkpoint:
+            transcript.append("[bold #f59e0b]⚡ 检测到挂起轮次（checkpoint.json）。输入 /resume 继续处理，或 /cancel 放弃。[/]")
+        # Delay heavy litellm import (~2.2s) so initial screen draw and first keystroke stay instant.
+        warmup_timer = threading.Timer(0.8, warmup_litellm)
+        warmup_timer.daemon = True
+        warmup_timer.start()
+
+    try:
+        while True:
+            while pending_modal_results:
+                modal_payload = pending_modal_results.popleft()
+                show_result(session, modal_payload, permission_mode=permission_mode, read_input=read_fn, stream_printer=stream_printer, transcript=transcript)  # type: ignore[arg-type]
+                if worker_thread is None and pending_queue:
+                    nxt = pending_queue.popleft()
                     if terminal_input is not None:
                         terminal_input.queued_count = len(pending_queue)
-                        terminal_input.transient_notice = f"当前正在输出，已排队 {len(pending_queue)} 条（输入 /cancel 可中断）"
-                    continue
+                    if terminal and nxt.strip():
+                        _echo_user_message(nxt.strip(), color=color, transcript=transcript)
+                    _start_bg_turn(lambda msg=nxt: session.retry() if msg.strip() == "/retry" else session.send(msg))
+            line = terminal_input.read() if terminal_input else input()
+            if line == _EVENT_SENTINEL:
+                _drain_turn_events()
+                continue
+            if line == _EXPAND_SENTINEL:
+                _show_tool_inspector(tool_display, color=color)
+                continue
+            command = line.split(maxsplit=1)
+            if not command:
+                continue
+            cmd, arg = command[0], (command[1].strip() if len(command) == 2 else "")
 
-                if cmd == "/expand":
-                    _show_tool_inspector(tool_display, color=color)
-                elif cmd == "/model":
-                    cfg_label = _format_workspace_display(models_config_path) if models_config_path is not None else ""
-                    alias = arg or choose_model(models, active_model, read_input=read_fn, config_label=cfg_label)
-                    if alias and alias != active_model:
-                        try:
-                            select_model(alias)
-                        except (ValueError, RuntimeError) as error:
-                            print(f"切换失败。{error}", file=sys.stderr)
-                        else:
-                            active_model = alias
-                            suffix = "（输入 /retry 用新模型继续本轮）" if session.has_pending_checkpoint else ""
-                            if terminal_input:
-                                terminal_input.active_model = alias
-                                terminal_input.transient_notice = f"已切换到 {_format_model_display(alias, models)}{suffix}"
-                            else:
-                                print(f"已切换到 {models.get(alias, alias)} [{alias}]。{suffix}", flush=True)
-                elif cmd in {"/mode", "/plan", "/goal"}:
-                    target_mode = cmd[1:] if cmd in {"/plan", "/goal"} else arg.casefold()
-                    extra_prompt = arg if cmd in {"/plan", "/goal"} else ""
-                    if not target_mode and _use_tui_menu(read_fn):
-                        modes = [("normal", "Normal 标准执行模式"), ("plan", "Plan 只读规划模式"), ("goal", "Goal 自主长任务模式")]
-                        outcome = run_interactive_menu(
-                            title="切换运行模式 (/mode)", subtitle=f"当前: {session.mode.upper()}",
-                            items_provider=lambda: [MenuItem(k, label, tag=k.upper()) for k, label in modes],
-                            footer_hints=(("↑/↓/鼠标", "选择"), ("Enter", "切换"), ("Esc/q", "返回")),
-                            initial_index=["normal", "plan", "goal"].index(session.mode) if session.mode in {"normal", "plan", "goal"} else 0,
-                        )
-                        target_mode = outcome.item.key if outcome and outcome.item else ""
-                    if target_mode not in {"normal", "plan", "goal"}:
-                        if not terminal:
-                            print(f"当前运行模式：{session.mode}。用法：/mode normal|plan|goal")
-                        continue
-                    session.set_mode(target_mode)
-                    if terminal_input:
-                        terminal_input.transient_notice = f"模式已切换为 {target_mode.upper()}"
-                    else:
-                        print(f"已切换运行模式为：{target_mode}。")
-                    if extra_prompt:
-                        if target_mode == "goal":
-                            TaskStateStore(state_root() / "projects" / project_identity(Path.cwd()) / "task.json").set_goal(extra_prompt)
-                        if terminal:
-                            _echo_user_message(extra_prompt, color=color)
-                            _start_bg_turn(lambda p=extra_prompt: session.send(p))
-                        else:
-                            _safe_run_turn(session, lambda: session.send(extra_prompt), permission_mode, read_fn, color, stream_printer)
-                elif cmd == "/resume":
-                    if not session.has_pending_checkpoint or session.pending_pause is None:
-                        print("当前没有挂起的断点轮次。")
-                    elif terminal:
-                        _start_bg_turn(lambda: session.pending_pause)  # type: ignore[arg-type]
-                    else:
-                        _safe_run_turn(session, lambda: session.pending_pause, permission_mode, read_fn, color, stream_printer)  # type: ignore[arg-type]
-                elif cmd == "/memory":
-                    _manage_memory(line, memory or MemoryManager(state_root(), project_identity(Path.cwd())), read_input=read_fn)
-                elif cmd in {"/tools", "/tool"}:
-                    _manage_tools(line, tools, read_input=read_fn)
-                elif cmd == "/skill":
-                    if prompt := _manage_skills(line, skill_registry, read_input=read_fn):
-                        if terminal:
-                            _start_bg_turn(lambda p=prompt: session.send(p))
-                        else:
-                            _safe_run_turn(session, lambda: session.send(prompt), permission_mode, read_fn, color, stream_printer)
-                elif cmd == "/mcp":
-                    _manage_mcp(line, mcp_manager, tools, read_input=read_fn)
-                elif cmd == "/hitl":
-                    target = {"default": "default", "on": "default", "auto": "auto", "off": "auto"}.get(arg.casefold())
-                    if target is None:
-                        print("用法：/hitl default|auto")
-                    elif not terminal and target == "auto":
-                        print("非交互模式不会自动批准工具操作。")
-                    else:
-                        permission_mode.set(target)
-                        if terminal_input:
-                            terminal_input.transient_notice = f"权限模式已切换为 {permission_mode.mode.upper()}"
-                        else:
-                            print(f"当前权限模式：{'Auto' if permission_mode.auto_approve else 'Default'}")
-                elif cmd == "/task":
-                    _manage_task(line, Path.cwd(), read_input=read_fn)
-                elif cmd == "/context":
-                    _show_context_trace(read_input=read_fn)
-                elif cmd == "/help":
-                    _show_info_lines("可用斜杠命令 (/help)", [f"{c:<10} {d}" for c, d in SLASH_COMMANDS], read_fn)
-                elif cmd == "/new":
-                    try:
-                        session.new_chat()
-                        tool_display.entries.clear()
-                        if terminal:
-                            sys.stdout.write("\x1b[2J\x1b[H")
-                            sys.stdout.flush()
-                            _console(color=color).print(_build_startup_banner(
-                                active_model=active_model,
-                                models=models,
-                                mode=session.mode,
-                                cwd=Path.cwd(),
-                                trace_html_path=session.trace_html_path,
-                                trace_path=session.trace_path,
-                            ))
-                        print("已开始新聊天；之前的原始记录已归档，相关 Memory 仍可使用。", flush=True)
-                    except (OSError, RuntimeError) as error:
-                        print(str(error), file=sys.stderr)
-                elif line.strip().casefold() in {"y", "yes", "n", "no"}:
-                    print("当前没有待处理的工具审批；这次选择没有发送给模型，也没有批准任何操作。", file=sys.stderr)
+            if cmd == "/cancel":
+                msg = "当前轮次已结束。" if session.cancel() else "当前没有进行中的轮次。"
+                if terminal_input is not None:
+                    terminal_input.transient_notice = msg
                 else:
-                    if terminal and line.strip():
-                        _echo_user_message(line.strip(), color=color)
-                        _start_bg_turn(lambda msg=line: session.retry() if msg.strip() == "/retry" else session.send(msg))
+                    print(msg)
+                if worker_thread is not None:
+                    session.request_cancel()
+                continue
+            if worker_thread is not None and cmd not in {"/expand", "/help", "/context", "/task"}:
+                pending_queue.append(line)
+                if terminal_input is not None:
+                    terminal_input.queued_count = len(pending_queue)
+                    terminal_input.transient_notice = f"当前正在输出，已排队 {len(pending_queue)} 条（输入 /cancel 可中断）"
+                continue
+
+            if cmd == "/expand":
+                _show_tool_inspector(tool_display, color=color)
+            elif cmd == "/model":
+                cfg_label = _format_workspace_display(models_config_path) if models_config_path is not None else ""
+                alias = arg or choose_model(models, active_model, read_input=read_fn, config_label=cfg_label)
+                if alias and alias != active_model:
+                    try:
+                        select_model(alias)
+                    except (ValueError, RuntimeError) as error:
+                        if terminal_input is not None:
+                            terminal_input.transient_notice = f"切换失败：{error}"
+                        else:
+                            print(f"切换失败。{error}", file=sys.stderr)
                     else:
-                        _safe_run_turn(session, lambda: session.retry() if line.strip() == "/retry" else session.send(line), permission_mode, read_fn, color, stream_printer)
-        finally:
-            if stdout_ctx is not None:
-                stdout_ctx.__exit__(None, None, None)
+                        active_model = alias
+                        suffix = "（输入 /retry 用新模型继续本轮）" if session.has_pending_checkpoint else ""
+                        if terminal_input:
+                            terminal_input.active_model = alias
+                            terminal_input.transient_notice = f"已切换到 {_format_model_display(alias, models)}{suffix}"
+                        else:
+                            print(f"已切换到 {models.get(alias, alias)} [{alias}]。{suffix}", flush=True)
+            elif cmd in {"/mode", "/plan", "/goal"}:
+                target_mode = cmd[1:] if cmd in {"/plan", "/goal"} else arg.casefold()
+                extra_prompt = arg if cmd in {"/plan", "/goal"} else ""
+                if not target_mode and _use_tui_menu(read_fn):
+                    modes = [("normal", "Normal 标准执行模式"), ("plan", "Plan 只读规划模式"), ("goal", "Goal 自主长任务模式")]
+                    outcome = run_interactive_menu(
+                        title="切换运行模式 (/mode)", subtitle=f"当前: {session.mode.upper()}",
+                        items_provider=lambda: [MenuItem(k, label, tag=k.upper()) for k, label in modes],
+                        footer_hints=(("↑/↓/鼠标", "选择"), ("Enter", "切换"), ("Esc/q", "返回")),
+                        initial_index=["normal", "plan", "goal"].index(session.mode) if session.mode in {"normal", "plan", "goal"} else 0,
+                    )
+                    target_mode = outcome.item.key if outcome and outcome.item else ""
+                if target_mode not in {"normal", "plan", "goal"}:
+                    if not terminal:
+                        print(f"当前运行模式：{session.mode}。用法：/mode normal|plan|goal")
+                    continue
+                session.set_mode(target_mode)
+                if terminal_input:
+                    terminal_input.transient_notice = f"模式已切换为 {target_mode.upper()}"
+                else:
+                    print(f"已切换运行模式为：{target_mode}。")
+                if extra_prompt:
+                    if target_mode == "goal":
+                        TaskStateStore(state_root() / "projects" / project_identity(Path.cwd()) / "task.json").set_goal(extra_prompt)
+                    if terminal:
+                        _echo_user_message(extra_prompt, color=color, transcript=transcript)
+                        _start_bg_turn(lambda p=extra_prompt: session.send(p))
+                    else:
+                        _safe_run_turn(session, lambda: session.send(extra_prompt), permission_mode, read_fn, color, stream_printer)
+            elif cmd == "/resume":
+                if not session.has_pending_checkpoint or session.pending_pause is None:
+                    if terminal_input is not None:
+                        terminal_input.transient_notice = "当前没有挂起的断点轮次。"
+                    else:
+                        print("当前没有挂起的断点轮次。")
+                elif terminal:
+                    _start_bg_turn(lambda: session.pending_pause)  # type: ignore[arg-type]
+                else:
+                    _safe_run_turn(session, lambda: session.pending_pause, permission_mode, read_fn, color, stream_printer)  # type: ignore[arg-type]
+            elif cmd == "/memory":
+                _manage_memory(line, memory or MemoryManager(state_root(), project_identity(Path.cwd())), read_input=read_fn)
+            elif cmd in {"/tools", "/tool"}:
+                _manage_tools(line, tools, read_input=read_fn)
+            elif cmd == "/skill":
+                if prompt := _manage_skills(line, skill_registry, read_input=read_fn):
+                    if terminal:
+                        _start_bg_turn(lambda p=prompt: session.send(p))
+                    else:
+                        _safe_run_turn(session, lambda: session.send(prompt), permission_mode, read_fn, color, stream_printer)
+            elif cmd == "/mcp":
+                _manage_mcp(line, mcp_manager, tools, read_input=read_fn)
+            elif cmd == "/hitl":
+                target = {"default": "default", "on": "default", "auto": "auto", "off": "auto"}.get(arg.casefold())
+                if target is None:
+                    if terminal_input is not None:
+                        terminal_input.transient_notice = "用法：/hitl default|auto"
+                    else:
+                        print("用法：/hitl default|auto")
+                elif not terminal and target == "auto":
+                    print("非交互模式不会自动批准工具操作。")
+                else:
+                    permission_mode.set(target)
+                    if terminal_input:
+                        terminal_input.transient_notice = f"权限模式已切换为 {permission_mode.mode.upper()}"
+                    else:
+                        print(f"当前权限模式：{'Auto' if permission_mode.auto_approve else 'Default'}")
+            elif cmd == "/task":
+                _manage_task(line, Path.cwd(), read_input=read_fn)
+            elif cmd == "/context":
+                _show_context_trace(read_input=read_fn)
+            elif cmd == "/help":
+                _show_info_lines("可用斜杠命令 (/help)", [f"{c:<10} {d}" for c, d in SLASH_COMMANDS], read_fn)
+            elif cmd == "/new":
+                try:
+                    session.new_chat()
+                    tool_display.entries.clear()
+                    if terminal and transcript is not None:
+                        transcript.clear()
+                        _populate_banner()
+                        if terminal_input is not None:
+                            terminal_input.transient_notice = "已开始新聊天；之前的原始记录已归档，相关 Memory 仍可使用。"
+                    else:
+                        print("已开始新聊天；之前的原始记录已归档，相关 Memory 仍可使用。", flush=True)
+                except (OSError, RuntimeError) as error:
+                    if terminal_input is not None:
+                        terminal_input.transient_notice = str(error)
+                    else:
+                        print(str(error), file=sys.stderr)
+            elif line.strip().casefold() in {"y", "yes", "n", "no"}:
+                msg = "当前没有待处理的工具审批；这次选择没有发送给模型，也没有批准任何操作。"
+                if terminal_input is not None:
+                    terminal_input.transient_notice = msg
+                else:
+                    print(msg, file=sys.stderr)
+            else:
+                if terminal and line.strip():
+                    _echo_user_message(line.strip(), color=color, transcript=transcript)
+                    _start_bg_turn(lambda msg=line: session.retry() if msg.strip() == "/retry" else session.send(msg))
+                else:
+                    _safe_run_turn(session, lambda: session.retry() if line.strip() == "/retry" else session.send(line), permission_mode, read_fn, color, stream_printer)
     except (EOFError, KeyboardInterrupt):
         session.cancel()
     finally:
+        _stop_ticker()
         if warmup_timer is not None:
             warmup_timer.cancel()
-        if alt_screen_active:
-            sys.stdout.write("\x1b[?1049l")
-            sys.stdout.flush()
 
 
 def _safe_run_turn(
