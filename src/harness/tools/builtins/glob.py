@@ -1,9 +1,8 @@
 """Find workspace files by a bounded glob pattern."""
 
 from collections.abc import Callable
-import fnmatch
 
-from src.harness.permission.workspace import Workspace, WorkspaceError
+from src.harness.permission.workspace import Workspace, WorkspaceError, glob_matches
 from src.harness.tools.base import BaseTool, ToolFailure
 
 
@@ -30,26 +29,20 @@ class GlobTool(BaseTool):
             raise ToolFailure("INVALID_PATTERN", "glob 只能匹配工作区内的相对路径。")
         base = arguments.get("path", ".")
         try:
-            base_parts = self.workspace.parts(base, allow_root=True)
-            results = [
-                candidate
-                for candidate in self.workspace.files(base, checkpoint)
-                if _matches(candidate, base_parts, pattern)
-            ]
+            ro_target = self.workspace.resolve_readonly(base)
+            if ro_target is not None:
+                ro_root = next(r for r in self.workspace.readonly_roots if ro_target.is_relative_to(r))
+                results = []
+                for entry in self.workspace.iter_readonly_files(ro_target, ro_root, checkpoint):
+                    rel = entry.relative_to(ro_target).as_posix()
+                    if glob_matches(rel, (), pattern):
+                        results.append(str(entry))
+            else:
+                base_parts = self.workspace.parts(base, allow_root=True)
+                results = [c for c in self.workspace.files(base, checkpoint) if glob_matches(c, base_parts, pattern)]
         except WorkspaceError as error:
             raise ToolFailure(error.code, str(error)) from error
-        truncated = len(results) > 500
-        results = results[:500]
         if not results:
             return "没有匹配的工作区文件。"
-        text = "\n".join(results)
-        if truncated:
-            text += "\n[结果已限制为前 500 条。]"
-        return text
-
-
-def _matches(path: str, base: tuple[str, ...], pattern: str) -> bool:
-    parts = tuple(path.split("/"))
-    relative = "/".join(parts[len(base) :]) if parts[: len(base)] == base else path
-    patterns = (pattern, pattern[3:]) if pattern.startswith("**/") else (pattern,)
-    return any(fnmatch.fnmatchcase(candidate, item) for candidate in (path, relative) for item in patterns)
+        text = "\n".join(results[:500])
+        return text + ("\n[结果已限制为前 500 条。]" if len(results) > 500 else "")

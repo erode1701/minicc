@@ -11,9 +11,21 @@ __pycache__/
 venv/
 env/
 
-# Local desktop metadata and personal Codex skill copies
+# Local desktop metadata and personal agent/collaboration context (not open-sourced)
 .DS_Store
-.codex/skills/
+.codex/
+AGENTS.md
+models.json
+docs/decisions/
+docs/workflow/
+docs/rules/
+.local-archive/
 
-# Learning notes
-docs/learn/
+# Generated evaluation reports
+evals/tools/reports/
+
+# Local build & versioned release artifacts
+releases/
+build/
+dist/
+*.egg-info/

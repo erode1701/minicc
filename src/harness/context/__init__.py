@@ -1,6 +1,14 @@
 """Context assembly, prompt catalog, and budget policy."""
 
-from src.harness.context.assembler import ContextAssembler, ContextBudget, ContextResult, ContextTrace, project_identity
+from src.harness.context.assembler import (
+    ContextAssembler,
+    ContextBudget,
+    ContextResult,
+    ContextTrace,
+    KnowledgeChunk,
+    KnowledgeProvider,
+    project_identity,
+)
 from src.harness.context.prompt import AgentProfile, PromptCatalog, SystemPromptProvider
 
 __all__ = [
@@ -9,6 +17,8 @@ __all__ = [
     "ContextBudget",
     "ContextResult",
     "ContextTrace",
+    "KnowledgeChunk",
+    "KnowledgeProvider",
     "PromptCatalog",
     "SystemPromptProvider",
     "project_identity",

@@ -1,16 +1,17 @@
 """Replace one exact, unique text span after explicit approval."""
 
-import difflib
 from collections.abc import Callable
-from dataclasses import dataclass
 
-from src.harness.permission.workspace import FileSnapshot, Workspace, WorkspaceError
-from src.harness.tools.base import ApprovalAction, BaseTool, ToolFailure
+from src.harness.permission.workspace import Workspace, WorkspaceError, diff_preview
+from src.harness.tools.base import ApprovalAction, ApprovalSpec, BaseTool, ToolFailure
 
 
 class EditTool(BaseTool):
     name = "edit"
-    description = "Replace one exact text span in a workspace file. Default permission mode requires approval."
+    description = (
+        "Replace one exact text span in a file. Paths outside the workspace trigger elevated user approval "
+        "(system directories and secret files are always blocked)."
+    )
     requires_approval = True
     read_only = False
     parameters = {
@@ -23,56 +24,52 @@ class EditTool(BaseTool):
         "required": ["path", "old_text", "new_text"],
         "additionalProperties": False,
     }
-    requires_approval = True
 
     def __init__(self, workspace: Workspace) -> None:
         self.workspace = workspace
 
     def execute(self, arguments: dict, checkpoint: Callable[[], None]) -> str:
-        del arguments, checkpoint
         raise ToolFailure("APPROVAL_REQUIRED", "edit 需要先经用户批准。")
 
     def approval(self, arguments: dict, checkpoint: Callable[[], None]) -> ApprovalAction:
         path, old, new = arguments["path"], arguments["old_text"], arguments["new_text"]
         if not old.strip() or old == new:
             raise ToolFailure("INVALID_ARGUMENTS", "old_text 不能为空，且新旧文本必须不同。")
+        external_target = None
         try:
             checkpoint()
-            baseline = self.workspace.snapshot(path)
+            if self.workspace.is_absolute_or_home(path):
+                external_target = self.workspace.validate_external_path(path)
+                baseline = self.workspace.snapshot_path(external_target, path)
+            else:
+                baseline = self.workspace.snapshot(path)
         except WorkspaceError as error:
             raise ToolFailure(error.code, str(error)) from error
         first = baseline.text.find(old)
         if first < 0 or baseline.text.find(old, first + 1) >= 0:
             raise ToolFailure("EDIT_NOT_UNIQUE", "old_text 必须在文件中恰好出现一次。")
-        updated = baseline.text[:first] + new + baseline.text[first + len(old):]
-        preview = "".join(difflib.unified_diff(
-            baseline.text.splitlines(keepends=True),
-            updated.splitlines(keepends=True),
-            fromfile=f"a/{path}",
-            tofile=f"b/{path}",
-        ))
-        if len(preview.encode("utf-8")) > 8_000:
-            raise ToolFailure("PREVIEW_TOO_LARGE", "编辑预览太长，请缩小修改范围。")
-        return EditAction(self.workspace, path, updated, baseline, preview)
-
-
-@dataclass(frozen=True)
-class EditAction:
-    workspace: Workspace
-    path: str
-    content: str
-    baseline: FileSnapshot
-    preview: str
-
-    def execute(self, checkpoint: Callable[[], None]) -> str:
+        updated = baseline.text[:first] + new + baseline.text[first + len(old) :]
         try:
-            self.workspace.replace(
-                self.path,
-                self.content,
-                self.baseline.identity,
-                self.baseline.digest,
-                checkpoint,
-            )
+            preview = diff_preview(baseline.text, updated, path, "编辑")
         except WorkspaceError as error:
             raise ToolFailure(error.code, str(error)) from error
-        return f"Updated {self.path}."
+        if external_target is not None:
+            preview = f"【提权编辑工作区外文件】目标：{external_target}\n\n{preview}"
+
+        def run(cp: Callable[[], None]) -> str:
+            try:
+                if external_target is not None:
+                    self.workspace.write_external(
+                        external_target,
+                        updated,
+                        cp,
+                        expected_identity=baseline.identity,
+                        expected_digest=baseline.digest,
+                    )
+                    return f"Updated {external_target}."
+                self.workspace.replace(path, updated, baseline.identity, baseline.digest, cp)
+            except WorkspaceError as error:
+                raise ToolFailure(error.code, str(error)) from error
+            return f"Updated {path}."
+
+        return ApprovalSpec(preview=preview, run=run, elevated=external_target is not None)

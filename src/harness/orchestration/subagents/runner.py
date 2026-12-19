@@ -19,22 +19,11 @@ from src.harness.tools.registry import ToolRegistry
 
 SUBAGENT_ROLES = {"explorer", "planner", "coder", "verifier"}
 _READ_ONLY_ROLES = {"explorer", "planner"}
-
 _ROLE_PROMPTS = {
-    "explorer": (
-        "你是 MiniCC 的 Explorer 子 Agent。你的职责是使用只读工具（read、glob、grep、web_search、web_fetch、memory_search、load_skill）"
-        "快速定位代码实现、查找引用或检索网页资料，并向父 Agent 返回简洁、带文件路径/行号或 URL 证据的调查结论。不要猜测未读取的内容。"
-    ),
-    "planner": (
-        "你是 MiniCC 的 Planner 子 Agent。你的职责是使用只读工具分析现有代码结构与约束，"
-        "向父 Agent 提供清晰的实施步骤、边界条件与验证建议。"
-    ),
-    "coder": (
-        "你是 MiniCC 的 Coder 子 Agent。你的职责是在分配的局部范围内完成代码创建或修改，并向父 Agent 报告实际改动的文件与结果。"
-    ),
-    "verifier": (
-        "你是 MiniCC 的 Verifier 子 Agent。你的职责是运行指定的测试或核查文件状态，向父 Agent 如实报告通过/失败证据。"
-    ),
+    "explorer": "你是 MiniCC 的 Explorer 子 Agent。使用只读工具快速定位代码实现与引用，返回带文件路径和行号证据的简洁结论。",
+    "planner": "你是 MiniCC 的 Planner 子 Agent。使用只读工具分析现有代码结构与约束，返回清晰的实施步骤、边界条件与验证建议。",
+    "coder": "你是 MiniCC 的 Coder 子 Agent。在分配的局部范围内完成代码创建或修改，并如实报告改动文件与结果。",
+    "verifier": "你是 MiniCC 的 Verifier 子 Agent。运行指定测试或核查文件状态，如实报告通过/失败证据。",
 }
 
 
@@ -60,32 +49,33 @@ class SubAgentRunner:
         mode_getter: Callable[[], str] | None = None,
         limits: TurnLimits = TurnLimits(requests=12, tool_attempts=24, seconds=180),
     ) -> None:
-        self._complete_getter = complete_getter
-        self._registry = registry
-        self._approval_policy_getter = approval_policy_getter
-        self._mode_getter = mode_getter
-        self._limits = limits
+        self._complete_getter, self._registry = complete_getter, registry
+        self._approval_policy_getter, self._mode_getter, self._limits = approval_policy_getter, mode_getter, limits
 
     def run(self, role: str, task: str, context: str = "") -> SubAgentResult:
         if role not in SUBAGENT_ROLES:
             raise ValueError(f"不支持的子 Agent 角色：{role}")
-        parent_mode = self._mode_getter() if self._mode_getter is not None else "normal"
-        if parent_mode == "plan" and role not in _READ_ONLY_ROLES:
+        if (self._mode_getter() if self._mode_getter else "normal") == "plan" and role not in _READ_ONLY_ROLES:
             raise ToolFailure("SUBAGENT_ROLE_DENIED", "Plan 模式下仅允许调用只读子 Agent（explorer 或 planner）。")
 
-        child_registry = self._build_child_registry(role)
-        prompt_parts = [f"【子任务（角色：{role}）】\n{task.strip()}"]
-        if context.strip():
-            prompt_parts.append(f"【父 Agent 提供的背景与上下文】\n{context.strip()}")
-        record = TurnRecord(messages=[{"role": "user", "content": "\n\n".join(prompt_parts)}])
-        system_history = [{"role": "system", "content": _ROLE_PROMPTS[role]}]
-        policy = self._approval_policy_getter() if self._approval_policy_getter is not None else None
+        child = ToolRegistry()
+        for tool in self._registry.all():
+            if tool.name in {"delegate_subagent", "ask_user", "update_plan", "install_skill"}:
+                continue
+            if role in _READ_ONLY_ROLES and not getattr(tool, "read_only", False):
+                continue
+            if role == "verifier" and not (getattr(tool, "read_only", False) or tool.name == "bash"):
+                continue
+            child.register(tool)
 
+        prompt = f"【子任务（角色：{role}）】\n{task.strip()}" + (f"\n\n【上下文】\n{context.strip()}" if context.strip() else "")
+        record = TurnRecord(messages=[{"role": "user", "content": prompt}])
+        policy = self._approval_policy_getter() if self._approval_policy_getter else None
         driver = run_turn(
-            system_history,
+            [{"role": "system", "content": _ROLE_PROMPTS[role]}],
             record,
             self._complete_getter(),
-            child_registry,
+            child,
             self._limits,
             approval_policy=policy,
             mode="plan" if role in _READ_ONLY_ROLES else "normal",
@@ -98,38 +88,21 @@ class SubAgentRunner:
                 reply = done.value
                 break
             if isinstance(pause, ApprovalRequest):
-                current_policy = policy() if policy is not None else "ask"
-                decision = current_policy == "approve" and not pause.elevated
+                decision = (policy() if policy else "ask") == "approve" and not pause.elevated
             elif isinstance(pause, ClarificationRequest):
                 decision = "请基于现有代码证据自行判断并在报告中注明不确定项。"
             elif isinstance(pause, RetryRequest):
                 driver.close()
                 raise ToolFailure("SUBAGENT_MODEL_ERROR", f"子 Agent 模型请求失败：{pause.message}")
 
-        tool_count = sum(1 for msg in record.messages if msg["role"] == "tool")
-        in_tokens = sum(u.input_tokens or 0 for u in record.usage)
-        out_tokens = sum(u.output_tokens or 0 for u in record.usage)
         return SubAgentResult(
             role=role,
             summary=reply,
             model_requests=record.model_requests,
-            tool_calls=tool_count,
-            input_tokens=in_tokens,
-            output_tokens=out_tokens,
+            tool_calls=sum(1 for m in record.messages if m["role"] == "tool"),
+            input_tokens=sum(u.input_tokens or 0 for u in record.usage),
+            output_tokens=sum(u.output_tokens or 0 for u in record.usage),
         )
-
-    def _build_child_registry(self, role: str) -> ToolRegistry:
-        child = ToolRegistry()
-        for tool in self._registry.all():
-            # Prevent recursion and interactive user blocking inside subagents
-            if tool.name in {"delegate_subagent", "ask_user", "update_plan", "install_skill"}:
-                continue
-            if role in _READ_ONLY_ROLES and not getattr(tool, "read_only", False):
-                continue
-            if role == "verifier" and not (getattr(tool, "read_only", False) or tool.name == "bash"):
-                continue
-            child.register(tool)
-        return child
 
 
 class DelegateSubAgentTool(BaseTool):
@@ -155,13 +128,9 @@ class DelegateSubAgentTool(BaseTool):
 
     def execute(self, arguments: dict, checkpoint: Callable[[], None]) -> str:
         checkpoint()
-        role = arguments["role"]
-        task = arguments["task"]
-        context = arguments.get("context", "")
-        result = self.runner.run(role, task, context)
+        res = self.runner.run(arguments["role"], arguments["task"], arguments.get("context", ""))
         checkpoint()
-        header = (
-            f"[SubAgent {result.role} 完成 · 模型请求={result.model_requests} · "
-            f"工具调用={result.tool_calls} · Tokens={result.input_tokens} in / {result.output_tokens} out]"
+        return (
+            f"[SubAgent {res.role} 完成 · 模型请求={res.model_requests} · "
+            f"工具调用={res.tool_calls} · Tokens={res.input_tokens} in / {res.output_tokens} out]\n{res.summary}"
         )
-        return f"{header}\n{result.summary}"

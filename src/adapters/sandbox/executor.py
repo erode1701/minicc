@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-from src.harness.memory.store import state_root
+from src.adapters.storage.json_file import state_root
 
 
 @dataclass(frozen=True)
@@ -23,10 +23,7 @@ class SandboxPolicy:
 @lru_cache(maxsize=1)
 def sandbox_available() -> bool:
     """Return True only when macOS sandbox-exec exists and is not blocked by an outer sandbox."""
-    if sys.platform != "darwin":
-        return False
-    sb_bin = shutil.which("sandbox-exec")
-    if sb_bin is None:
+    if sys.platform != "darwin" or (sb_bin := shutil.which("sandbox-exec")) is None:
         return False
     try:
         probe = subprocess.run(
@@ -42,13 +39,9 @@ def sandbox_available() -> bool:
         return False
 
 
-def _escape_sbpl(path: str) -> str:
-    return path.replace("\\", "\\\\").replace('"', '\\"')
-
-
 def build_seatbelt_profile(policy: SandboxPolicy) -> str:
-    """Build a macOS Seatbelt profile restricting file writes to the workspace, state_root, and /tmp."""
-    writable: set[str] = {
+    """Build a macOS Seatbelt profile restricting file writes to workspace, state_root, and /tmp."""
+    writable = {
         str(policy.workspace.resolve()),
         str(state_root().expanduser().resolve()),
         "/tmp",
@@ -63,33 +56,21 @@ def build_seatbelt_profile(policy: SandboxPolicy) -> str:
         except OSError:
             continue
 
-    subpaths = "\n  ".join(f'(subpath "{_escape_sbpl(item)}")' for item in sorted(writable))
-    network_rule = "(allow network*)" if policy.allow_network else '(deny network*)\n(allow network* (remote unix-socket))'
+    escape = lambda p: p.replace("\\", "\\\\").replace('"', '\\"')
+    subpaths = "\n  ".join(f'(subpath "{escape(item)}")' for item in sorted(writable))
+    net = "(allow network*)" if policy.allow_network else "(deny network*)\n(allow network* (remote unix-socket))"
     return (
-        "(version 1)\n"
-        "(allow default)\n"
-        "(deny file-write*)\n"
-        f"{network_rule}\n"
-        "(allow file-write*\n"
-        '  (literal "/dev/null")\n'
-        '  (literal "/dev/zero")\n'
-        '  (literal "/dev/tty")\n'
-        '  (literal "/dev/ptmx")\n'
-        '  (regex #"^/dev/ttys[0-9]+$")\n'
-        f"  {subpaths}\n"
-        ")\n"
+        f"(version 1)\n(allow default)\n(deny file-write*)\n{net}\n"
+        '(allow file-write*\n  (literal "/dev/null")\n  (literal "/dev/zero")\n  (literal "/dev/tty")\n'
+        f'  (literal "/dev/ptmx")\n  (regex #"^/dev/ttys[0-9]+$")\n  {subpaths}\n)\n'
     )
 
 
 def wrap_sandbox_command(
     shell: str, command: str, policy: SandboxPolicy, *, unsandboxed: bool = False
 ) -> tuple[list[str], bool]:
-    """Return (argv, is_sandboxed) for subprocess.Popen."""
     base_cmd = [shell, "--noprofile", "--norc", "-c", command]
-    if unsandboxed or not sandbox_available():
-        return base_cmd, False
     sb_bin = shutil.which("sandbox-exec")
-    if sb_bin is None:
+    if unsandboxed or not sandbox_available() or sb_bin is None:
         return base_cmd, False
-    profile = build_seatbelt_profile(policy)
-    return [sb_bin, "-p", profile, *base_cmd], True
+    return [sb_bin, "-p", build_seatbelt_profile(policy), *base_cmd], True

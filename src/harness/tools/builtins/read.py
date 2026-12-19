@@ -8,7 +8,7 @@ from src.harness.tools.base import BaseTool, ToolFailure
 
 class ReadTool(BaseTool):
     name = "read"
-    description = "Read workspace text."
+    description = "Read UTF-8 text from the workspace or allowed readonly roots (tool-outputs and skill directories)."
     read_only = True
     parameters = {
         "type": "object",
@@ -28,7 +28,11 @@ class ReadTool(BaseTool):
         try:
             checkpoint()
             path = arguments["path"]
-            snapshot = self.workspace.snapshot(path)
+            ro_target = self.workspace.resolve_readonly(path)
+            if ro_target is not None:
+                snapshot = self.workspace.snapshot_path(ro_target, path)
+            else:
+                snapshot = self.workspace.snapshot(path)
         except WorkspaceError as error:
             raise ToolFailure(error.code, str(error)) from error
         start = arguments.get("start_line", 1)
