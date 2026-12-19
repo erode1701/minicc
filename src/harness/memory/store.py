@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, fields
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from functools import wraps
 import json
 from pathlib import Path
 import re
 import uuid
 
-from src.adapters.storage.json_file import atomic_write_json, file_lock, state_root
+from src.adapters.storage.json_file import atomic_write_json, file_lock
 from src.harness.retrieval.lexical import normalize_whitespace, tokenize
 
 MEMORY_CATEGORIES = {"user_preference", "user_correction", "project_fact", "decision", "procedure", "reference"}
@@ -39,7 +39,7 @@ SENSITIVE = re.compile(
 
 
 def now_utc() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _parse_utc(ts: str | None) -> datetime | None:
@@ -47,19 +47,19 @@ def _parse_utc(ts: str | None) -> datetime | None:
         return None
     try:
         dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
     except ValueError:
         return None
 
 
-def _is_expired(item: "Memory", now: datetime) -> bool:
+def _is_expired(item: Memory, now: datetime) -> bool:
     if not item.valid_until:
         return False
     expiry = _parse_utc(item.valid_until)
     return expiry <= now if expiry is not None else item.valid_until <= now.isoformat()
 
 
-def _conflict_rank_key(item: "Memory") -> tuple[int, float, float]:
+def _conflict_rank_key(item: Memory) -> tuple[int, float, float]:
     ts = _parse_utc(item.effective_at or item.created_at)
     return (
         SOURCE_PRIORITY.get(item.source_type, 0),
@@ -68,7 +68,7 @@ def _conflict_rank_key(item: "Memory") -> tuple[int, float, float]:
     )
 
 
-def arbitrate_conflict(memories: list["Memory"]) -> list["Memory"]:
+def arbitrate_conflict(memories: list[Memory]) -> list[Memory]:
     """Rank conflicting memories by (source_priority, confidence, effective_at) descending."""
     return sorted(memories, key=_conflict_rank_key, reverse=True)
 
@@ -138,7 +138,7 @@ class MemoryStore:
         self.path, self.scope = path, scope
 
     def list(self, *, include_history: bool = False, include_deleted: bool = False, include_expired: bool = False) -> list[Memory]:
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         visible = []
         for item in self._read_all():
             if not item.active or item.status == "deleted":

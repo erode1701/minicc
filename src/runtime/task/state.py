@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 import json
 from pathlib import Path
 
@@ -103,7 +103,7 @@ class TaskStateStore:
             raise RuntimeError(f"任务状态格式无效：{self.path}") from error
 
     def save(self, state: TaskState, *, expected_version: int | None = None) -> TaskState:
-        state.updated_at = datetime.now(timezone.utc).isoformat()
+        state.updated_at = datetime.now(UTC).isoformat()
         written = cas_write_json(self.path, asdict(state), expected_version=expected_version)
         state.version = int(written["version"])
         return state
@@ -180,6 +180,6 @@ class TaskStateStore:
 
     def _save_unlocked(self, state: TaskState) -> TaskState:
         state.version += 1
-        state.updated_at = datetime.now(timezone.utc).isoformat()
+        state.updated_at = datetime.now(UTC).isoformat()
         atomic_write_json(self.path, asdict(state))
         return state

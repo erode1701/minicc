@@ -88,7 +88,7 @@ class ContextBudget:
     max_skill_chars: int = 8000
 
     @classmethod
-    def from_config(cls, settings: object) -> "ContextBudget":
+    def from_config(cls, settings: object) -> ContextBudget:
         if settings is None:
             return cls()
         if not isinstance(settings, dict):
@@ -98,7 +98,7 @@ class ContextBudget:
         return cls(**settings)
 
     @classmethod
-    def for_model(cls, config: dict, model_alias: str) -> "ContextBudget":
+    def for_model(cls, config: dict, model_alias: str) -> ContextBudget:
         if not isinstance(config, dict):
             raise ValueError("模型配置必须是对象。")
         base = config.get("context_budget")

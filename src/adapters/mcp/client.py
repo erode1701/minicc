@@ -33,7 +33,7 @@ class McpServerConfig:
     timeout: float = 30.0
 
     @classmethod
-    def from_dict(cls, name: str, raw: object) -> "McpServerConfig":
+    def from_dict(cls, name: str, raw: object) -> McpServerConfig:
         if not isinstance(raw, dict):
             raise ValueError(f"mcp_servers.{name} 配置必须是对象。")
         cmd, args, env, cwd = raw.get("command"), raw.get("args", []), raw.get("env", {}), raw.get("cwd")
@@ -244,7 +244,7 @@ class McpManager:
         self._registry: ToolRegistry | None = None
 
     @classmethod
-    def from_config(cls, raw: object, workspace: Path | None = None, *, state_path: Path | None = None) -> "McpManager":
+    def from_config(cls, raw: object, workspace: Path | None = None, *, state_path: Path | None = None) -> McpManager:
         if raw is None:
             return cls(workspace=workspace, state_path=state_path)
         if not isinstance(raw, dict):

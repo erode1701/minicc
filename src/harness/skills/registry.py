@@ -35,7 +35,7 @@ def _reject_alias(self, node):  # noqa: ANN001, ANN202
 
 _NoAliasSafeLoader.add_constructor(None, yaml.SafeLoader.construct_undefined)
 _NoAliasSafeLoader.compose_node = lambda self, parent, index: (  # type: ignore[method-assign]
-    (_reject_alias(self, self.peek_event()) if isinstance(self.peek_event(), yaml.AliasEvent) else yaml.SafeLoader.compose_node(self, parent, index))
+    _reject_alias(self, self.peek_event()) if isinstance(self.peek_event(), yaml.AliasEvent) else yaml.SafeLoader.compose_node(self, parent, index)
 )
 
 

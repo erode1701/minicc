@@ -8,7 +8,7 @@ global symlink at `~/.local/bin/minicc`.
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 import hashlib
 import json
 import os
@@ -192,7 +192,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
         "git_commit": commit,
         "git_dirty": dirty,
         "python": sys.version.split()[0],
-        "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "built_at": datetime.now(UTC).isoformat(timespec="seconds"),
     }
     (release_dir / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
