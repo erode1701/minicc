@@ -1,0 +1,17 @@
+{
+  "minicc-pre-commit-gate": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": ".venv/bin/python scripts/hooks/pre_commit_check.py",
+            "timeout": 20
+          }
+        ]
+      }
+    ]
+  }
+}
